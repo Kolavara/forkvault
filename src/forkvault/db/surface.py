@@ -32,11 +32,30 @@ class _Open:
     auth: StepAuthorizer
 
 
+FileSignature = tuple[int, int, bytes, int, int]
+
+
+def file_signature(path: Path) -> FileSignature:
+    """Cheap change detector for writers outside the step connection (e.g. a subprocess):
+    size + mtime + SQLite's file change counter (header bytes 24..28) + the WAL file's stat."""
+    if not path.is_file():
+        return (-1, -1, b"", -1, -1)
+    st = path.stat()
+    with path.open("rb") as handle:
+        handle.seek(24)
+        counter = handle.read(4)
+    wal = path.with_name(path.name + "-wal")
+    wal_st = wal.stat() if wal.is_file() else None
+    wal_sig = (wal_st.st_size, wal_st.st_mtime_ns) if wal_st is not None else (-1, -1)
+    return (st.st_size, st.st_mtime_ns, counter, *wal_sig)
+
+
 @dataclass
 class _DbStep:
     savepoint: str
     parent: DbRoot
     open: dict[str, _Open] = field(default_factory=dict)
+    signatures: dict[str, FileSignature] = field(default_factory=dict)
 
 
 class DbSurface:
@@ -118,10 +137,20 @@ class DbSurface:
         self._steps[scope.key] = step
         for db in self._dbs:
             auth = StepAuthorizer(db.alias, self._engine)
-            conn = self._adapter.connect_step(
-                self.branch_path(scope.branch, db), auth, step.savepoint
-            )
+            path = self.branch_path(scope.branch, db)
+            step.signatures[db.alias] = file_signature(path)
+            conn = self._adapter.connect_step(path, auth, step.savepoint)
             step.open[db.alias] = _Open(conn, auth)
+
+    def _changed_outside(self, scope: StepScope, step: _DbStep, alias: str) -> bool:
+        db = self._cfg(alias)
+        return file_signature(self.branch_path(scope.branch, db)) != step.signatures.get(alias)
+
+    def _cfg(self, alias: str) -> DatabaseCfg:
+        for db in self._dbs:
+            if db.alias == alias:
+                return db
+        raise DbError("unknown database alias", code="FV-DB-005", context={"db": alias})
 
     def connection(self, scope: StepScope, alias: str) -> sqlite3.Connection:
         step = self._steps.get(scope.key)
@@ -136,7 +165,8 @@ class DbSurface:
         events: list[tuple[str, dict[str, JsonValue]]] = []
         for alias, handle in step.open.items():
             parent_digest = step.parent.digest_of(alias)
-            digest, deltas = self._collect_one(alias, handle, parent_digest)
+            outside = self._changed_outside(scope, step, alias)
+            digest, deltas = self._collect_one(alias, handle, parent_digest, outside=outside)
             digests[alias] = digest
             all_deltas += deltas
             if deltas:
@@ -146,7 +176,7 @@ class DbSurface:
         return SurfaceResult(root, deltaset, len(all_deltas), tuple(events))
 
     def _collect_one(
-        self, alias: str, handle: _Open, parent_digest: str | None
+        self, alias: str, handle: _Open, parent_digest: str | None, *, outside: bool
     ) -> tuple[str, list[DbDelta]]:
         auth = handle.auth
         if auth.denial is not None:
@@ -156,17 +186,31 @@ class DbSurface:
                 "the step's SAVEPOINT was ended by the tool",
                 context={"rule_id": "builtin.db_transaction"},
             )
-        if not auth.written and not auth.ddl and parent_digest is not None:
+        if not auth.written and not auth.ddl and not outside and parent_digest is not None:
             return parent_digest, []
         with auth.bypass():
             manifest = self._adapter.digest(handle.conn)
         deltas = self._adapter.diff(alias, self.manifest(parent_digest), manifest)
+        self._enforce_posthoc(alias, deltas)
         verdict = self._engine.db_rows(alias, row_count(deltas))
         if verdict.denied:
             raise DbDeniedError(
                 verdict.reason, code="FV-DB-001", context={"rule_id": verdict.rule_id}
             )
         return manifest_digest(manifest, self._store), deltas
+
+    def _enforce_posthoc(self, alias: str, deltas: list[DbDelta]) -> None:
+        """Writers outside the authorized connection (subprocesses) get the same table policy
+        after the fact; a violation denies the step and the branch copy is rebuilt (§6.2)."""
+        for delta in deltas:
+            if delta.op == "ddl":
+                verdict = self._engine.db_access(alias, None, "ddl")
+            else:
+                verdict = self._engine.db_access(alias, delta.table, "write")
+            if verdict.denied:
+                raise DbDeniedError(
+                    f"{verdict.reason} (table {delta.table})", context={"rule_id": verdict.rule_id}
+                )
 
     def release(self, scope: StepScope) -> None:
         step = self._steps.pop(scope.key, None)
@@ -187,15 +231,17 @@ class DbSurface:
             handle = step.open.get(db.alias)
             if handle is None:
                 continue
+            rebuild = self._changed_outside(scope, step, db.alias)
             try:
                 with handle.auth.bypass():
                     self._adapter.rollback_to(handle.conn, step.savepoint)
             except sqlite3.Error:
-                handle.conn.close()  # savepoint gone: rebuild the branch copy from the parent
-                manifest = self._manifest_for(step.parent, db.alias)
-                self._adapter.open_branch(self.branch_path(scope.branch, db), manifest)
+                rebuild = True  # savepoint gone: rebuild the branch copy from the parent
             finally:
                 handle.conn.close()
+            if rebuild:  # also undoes commits made by a subprocess outside the SAVEPOINT
+                manifest = self._manifest_for(step.parent, db.alias)
+                self._adapter.open_branch(self.branch_path(scope.branch, db), manifest)
 
     # ------------------------------------------------------------------ verification / diff
     def recompute(self, branch: str) -> str:

@@ -153,6 +153,74 @@ class IntegrityViolation(_Data):
     actual: str | None
 
 
+class ProcStarted(_Data):
+    argv_normalized: str
+    cwd_rel: str
+
+
+class ProcExited(_Data):
+    exit_code: int | None
+    duration_ms: int
+    stdout_blob: str | None
+    stderr_blob: str | None
+    timed_out: bool
+    truncated: bool
+
+
+class SecretDetected(_Data):
+    surface: str
+    finding: dict[str, JsonValue]
+    action_taken: Literal["block", "redact", "warn"]
+    canary: bool
+
+
+class HttpRead(_Data):
+    method: str
+    url: str
+    mode: str
+    status: int
+    cassette_hit: bool
+
+
+class HttpIntentStaged(_Data):
+    intent_id: str
+    intent: dict[str, JsonValue]
+    synthetic_status: int
+
+
+class ApprovalRequested(_Data):
+    approval_id: str
+    subject: str
+    decision_id: str | None
+    rule_id: str
+
+
+class ApprovalResolved(_Data):
+    approval_id: str
+    approved: bool
+    by: str
+    reason: str
+
+
+class BudgetUpdated(_Data):
+    spent: dict[str, JsonValue]
+    remaining: dict[str, JsonValue]
+
+
+class CommitIntentFlushed(_Data):
+    commit_id: str
+    intent_id: str
+    status: int | None
+    attempt: int
+    ok: bool
+
+
+class CommitPartial(_Data):
+    commit_id: str
+    flushed: list[str]
+    pending: list[str]
+
+
 DATA_MODELS: Final[dict[str, type[_Data]]] = {
     "run.started": RunStarted,
     "run.finished": RunFinished,
@@ -173,6 +241,16 @@ DATA_MODELS: Final[dict[str, type[_Data]]] = {
     "commit.completed": CommitCompleted,
     "commit.failed": CommitFailed,
     "integrity.violation": IntegrityViolation,
+    "proc.started": ProcStarted,
+    "proc.exited": ProcExited,
+    "secret.detected": SecretDetected,
+    "http.read": HttpRead,
+    "http.intent.staged": HttpIntentStaged,
+    "approval.requested": ApprovalRequested,
+    "approval.resolved": ApprovalResolved,
+    "budget.updated": BudgetUpdated,
+    "commit.intent_flushed": CommitIntentFlushed,
+    "commit.partial": CommitPartial,
 }
 
 INLINE_DELTA_LIMIT: Final = 500

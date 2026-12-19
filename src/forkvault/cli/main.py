@@ -1,4 +1,4 @@
-"""``forkvault`` CLI (Phase 1): init, status, log, diff, fork, rollback, commit, verify, recover."""
+"""``forkvault`` CLI: init status log diff fork rollback commit verify recover run intents."""
 
 from __future__ import annotations
 
@@ -10,8 +10,9 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from forkvault.core.errors import ForkVaultError
+from forkvault.core.errors import ConfigError, ForkVaultError
 from forkvault.core.hashing import short
+from forkvault.core.intents import render_intent
 from forkvault.core.vault import Vault
 from forkvault.fs.diff import unified_diff
 from forkvault.runtime import init_vault, open_vault
@@ -85,6 +86,11 @@ def _print_diff(vault: Vault, a: str, b: str, *, patch: bool) -> None:
     for row in sets["db"].db:
         target = row.ddl.name if row.ddl is not None else row.pk
         console.print(f"db  {row.op:<6} {row.db}.{row.table} {target}")
+    for _, intent in vault.intent_diff(a, b):
+        console.print(f"http {intent.method:<6} {intent.url}")
+        if patch:
+            body = vault.services.intents.body(intent)
+            console.print(render_intent(intent, body), end="", markup=False)
 
 
 @app.command()
@@ -165,6 +171,56 @@ def recover(project: ProjectOpt = Path()) -> None:
             console.print(f"{action.commit_id}: {action.previous_state} -> {action.outcome}")
         if not actions:
             console.print("nothing to recover")
+
+    _run(go)
+
+
+def _base_urls(pairs: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for pair in pairs:
+        name, sep, url = pair.partition("=")
+        if not sep or not name or not url:
+            raise ConfigError("--base-url expects NAME=URL", context={"value": name})
+        out[name] = url
+    return out
+
+
+@app.command(context_settings={"allow_interspersed_args": False})
+def run(
+    argv: Annotated[list[str], typer.Argument(help="Command and arguments (after --).")],
+    branch: Annotated[str, typer.Option("--branch", "-b")] = "main",
+    base_url: Annotated[
+        list[str] | None,
+        typer.Option("--base-url", help="NAME=URL: point env var NAME at the staging proxy."),
+    ] = None,
+    project: ProjectOpt = Path(),
+) -> None:
+    """Run a policy-gated command in a branch workspace as one checkpointed step."""
+
+    def go() -> None:
+        with open_vault(project) as vault:
+            result = vault.run(branch, argv, base_urls=_base_urls(base_url or []))
+            if result.value is not None:
+                console.print(result.value.text, end="", markup=False)
+            console.print(f"{result.status} {short(result.node_id or '') or '-'}")
+            if result.status not in ("ok", "tool_error"):
+                console.print(f"error {result.error}", markup=False)
+                raise typer.Exit(code=1)
+
+    _run(go)
+
+
+@app.command()
+def intents(branch: str = "main", project: ProjectOpt = Path()) -> None:
+    """List the staged HTTP intents of a branch with their flush status."""
+
+    def go() -> None:
+        table = Table("intent", "#", "method", "url", "status")
+        for intent_id, intent, status in open_vault(project).intents(branch):
+            table.add_row(
+                short(intent_id), str(intent.seq), intent.method, intent.url, status.state
+            )
+        console.print(table)
 
     _run(go)
 

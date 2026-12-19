@@ -51,6 +51,14 @@ class Layout:
         return self.state / "meta"
 
     @property
+    def intents_status(self) -> Path:
+        return self.state / "intents.json"
+
+    @property
+    def cassettes(self) -> Path:
+        return self.state / "cassettes"
+
+    @property
     def version_file(self) -> Path:
         return self.state / "VERSION"
 

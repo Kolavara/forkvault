@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Concatenate
+from types import TracebackType
+from typing import Concatenate, Self
 
 from pydantic import JsonValue
 
@@ -13,15 +14,32 @@ from forkvault.core import branch_ops, lifecycle
 from forkvault.core import commit as commit_ops
 from forkvault.core.context import ToolContext
 from forkvault.core.errors import ConfigError
-from forkvault.core.models import Branch, DeltaSet, Node, StateDigest
+from forkvault.core.exchange import HttpReply, ProcOutcome
+from forkvault.core.models import Branch, DeltaSet, HttpIntent, IntentStatus, Node, StateDigest
 from forkvault.core.models.state import EMPTY_INTENT_LOG
 from forkvault.core.services import Services
 from forkvault.policy.engine import PolicyEngine
+from forkvault.policy.matchers import normalize_argv
 
 
 class Vault:
     def __init__(self, svc: Services) -> None:
         self._svc = svc
+
+    def close(self) -> None:
+        """Stop background resources (egress proxy, HTTP clients). Idempotent."""
+        self._svc.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     # ------------------------------------------------------------------ properties
     @property
@@ -101,6 +119,84 @@ class Vault:
             return wrapper
 
         return decorate
+
+    def run(
+        self,
+        branch: str,
+        argv: Sequence[str],
+        *,
+        stdin: bytes | None = None,
+        timeout_seconds: float | None = None,
+        base_urls: Mapping[str, str] | None = None,
+    ) -> lifecycle.StepResult[ProcOutcome]:
+        """One ``proc.exec`` step: gated subprocess in the branch workspace (§13).
+
+        A non-zero exit or a timeout checkpoints with ``outcome=tool_error`` (the agent sees it).
+        """
+        args = list(argv)
+        request = lifecycle.ActionRequest(
+            "proc.exec", normalize_argv(args), {"argv": args}, adapter="proc"
+        )
+
+        def call(ctx: ToolContext) -> ProcOutcome:
+            outcome = ctx.run(
+                args, stdin=stdin, timeout_seconds=timeout_seconds, base_urls=base_urls
+            )
+            if not outcome.ok:
+                kind = "timeout" if outcome.timed_out else "exit_status"
+                ctx.mark_tool_error(kind, f"{outcome.argv_normalized} -> {outcome.exit_code}")
+            return outcome
+
+        return self.step(branch, request, call)
+
+    def http(
+        self,
+        branch: str,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes = b"",
+    ) -> lifecycle.StepResult[HttpReply]:
+        """One ``http.request`` step through the egress gate (mutations are staged)."""
+        args: dict[str, object] = {
+            "method": method.upper(),
+            "url": url,
+            "headers": dict(headers or {}),
+            "body": body,
+        }
+        request = lifecycle.ActionRequest("http.request", url, args, adapter="http")
+        return self.step(
+            branch, request, lambda ctx: ctx.request(method, url, headers=headers, body=body)
+        )
+
+    def llm[T](
+        self,
+        branch: str,
+        *,
+        model: str,
+        est_input_tokens: int,
+        max_tokens: int,
+        call: Callable[[ToolContext], T],
+    ) -> lifecycle.StepResult[T]:
+        """One ``llm.call`` step: worst-case budget pre-check, then ``call`` reports usage."""
+        args: dict[str, object] = {
+            "model": model,
+            "est_input_tokens": est_input_tokens,
+            "max_tokens": max_tokens,
+        }
+        request = lifecycle.ActionRequest("llm.call", model, args, adapter="agent")
+        return self.step(branch, request, call)
+
+    # ------------------------------------------------------------------ intents
+    def intents(self, branch: str = "main") -> list[tuple[str, HttpIntent, IntentStatus]]:
+        """The branch head's intent log with flush statuses."""
+        queue = self._svc.intents
+        head = self._svc.node(self._svc.refs.read_branch(branch).head)
+        return [(i, queue.intent(i), queue.status(i)) for i in queue.log(head.state.http_root)]
+
+    def intent_diff(self, a: str, b: str) -> list[tuple[str, HttpIntent]]:
+        return branch_ops.intent_diff(self._svc, a, b)
 
     # ------------------------------------------------------------------ branches
     def branches(self) -> list[Branch]:

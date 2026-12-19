@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
+from forkvault.core.approval import Approvals
 from forkvault.core.cas import ObjectStore
 from forkvault.core.clock import Clock
 from forkvault.core.errors import BranchStateError, IntegrityError, ObjectMissingError
+from forkvault.core.exchange import HttpProvider, IntentFlusher, ProcProvider
 from forkvault.core.hashing import TAG_NODE
 from forkvault.core.ids import IdProvider
+from forkvault.core.intents import IntentQueue
+from forkvault.core.intercept import ActionScanner
 from forkvault.core.journal import JournalStore
 from forkvault.core.layout import Layout
 from forkvault.core.models import Branch, BranchStatus, Node
 from forkvault.core.refs import RefStore
 from forkvault.core.surface import Surface
 from forkvault.policy.engine import PolicyEngine
+from forkvault.policy.ledger import RunLedger
 from forkvault.telemetry.bus import EventBus
 
 
@@ -32,7 +37,19 @@ class Services:
     clock: Clock
     ids: IdProvider
     run_id: str
-    extras: dict[str, object] = field(default_factory=dict)
+    intents: IntentQueue
+    ledger: RunLedger
+    approvals: Approvals
+    scanner: ActionScanner | None = None
+    proc: ProcProvider | None = None
+    http: HttpProvider | None = None
+    flusher: IntentFlusher | None = None
+    closers: list[Callable[[], None]] = field(default_factory=list)
+
+    def close(self) -> None:
+        """Release background resources (egress proxy threads, HTTP clients)."""
+        while self.closers:
+            self.closers.pop()()
 
     def surface(self, name: str) -> Surface:
         for surface in self.surfaces:

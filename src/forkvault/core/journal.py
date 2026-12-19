@@ -3,8 +3,9 @@
 State machine::
 
     PREPARED ──► FINALIZING ──► DONE
-       │  └────► FLUSHING ──► FINALIZING        (Phase 3: HTTP flush)
-       └──► ABORTED            FLUSHING ──► PARTIAL
+       │  └────► FLUSHING ──► FINALIZING        (HTTP flush, then local finalize)
+       └──► ABORTED            FLUSHING ──► PARTIAL   (k > 0 intents already flushed)
+                               FLUSHING ──► ABORTED   (first intent failed: nothing external)
 
 Every transition is an fsynced atomic rewrite, so after a crash the file shows the last state that
 was durably reached. ``forkvault recover`` reads all non-terminal journals.
@@ -25,7 +26,7 @@ JournalState = Literal["PREPARED", "FLUSHING", "FINALIZING", "DONE", "ABORTED", 
 
 TRANSITIONS: Final[dict[str, frozenset[str]]] = {
     "PREPARED": frozenset({"FLUSHING", "FINALIZING", "ABORTED"}),
-    "FLUSHING": frozenset({"FINALIZING", "PARTIAL"}),
+    "FLUSHING": frozenset({"FINALIZING", "PARTIAL", "ABORTED"}),
     "FINALIZING": frozenset({"DONE"}),
     "DONE": frozenset(),
     "ABORTED": frozenset(),
@@ -41,7 +42,8 @@ class CommitJournal(MutableModel):
     head: Hash
     state: JournalState = "PREPARED"
     surfaces: list[str] = Field(default_factory=list)
-    flushed: list[Hash] = Field(default_factory=list)
+    intents: list[Hash] = Field(default_factory=list)  # flush plan, in order
+    flushed: list[Hash] = Field(default_factory=list)  # appended + fsynced after each send
     error_code: str | None = None
 
 
@@ -72,6 +74,14 @@ class JournalStore:
                 context={"from": journal.state, "to": state, "commit_id": journal.commit_id},
             )
         updated = journal.model_copy(update={"state": state, "error_code": error_code})
+        self.write(updated)
+        return updated
+
+    def record_flushed(self, journal: CommitJournal, intent_id: str) -> CommitJournal:
+        """Durably note one irreversible send before attempting the next (§8 FLUSH_HTTP)."""
+        if journal.state != "FLUSHING":
+            raise CommitFailedError("intents are only flushed in FLUSHING")
+        updated = journal.model_copy(update={"flushed": [*journal.flushed, intent_id]})
         self.write(updated)
         return updated
 

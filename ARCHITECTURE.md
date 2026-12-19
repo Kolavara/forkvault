@@ -1,4 +1,4 @@
-# ForkVault — Architecture Specification (v0.2, Phase 1)
+# ForkVault — Architecture Specification (v0.3, Phase 2)
 
 > Local-first, cross-platform **Transactional Sandbox**, **Time-Travel DAG**, and **Egress Firewall**
 > for AI agents. One transactional boundary over three mutation surfaces: **Filesystem**,
@@ -68,13 +68,21 @@ forkvault/
 │   │   ├── branch_ops.py         #   fork / rollback / verify (I-04) / log / diff
 │   │   ├── journal.py            #   commit journal state machine (§8)
 │   │   ├── commit.py             #   commit coordinator + recovery (§8)
-│   │   ├── vault.py              #   `Vault` facade (step/tool/fork/rollback/commit/verify)
+│   │   ├── vault.py              #   `Vault` facade (step/tool/run/http/llm/fork/rollback/commit/verify)
+│   │   ├── step_commit.py        #   P2 — CHECKPOINT half of the lifecycle (node, usage, deferred events)
+│   │   ├── intercept.py          #   P2 — INTERCEPT: subjects, policy verdict, secret scan of args
+│   │   ├── scan_writes.py        #   P2 — post-STAGE secret scan of file writes (warn/block/off)
+│   │   ├── exchange.py           #   P2 — Proc/Http/IntentFlusher protocols + request/reply DTOs
+│   │   ├── approval.py           #   P2 — ApprovalBroker protocol, brokers, timeout, `Approvals`
+│   │   ├── intents.py            #   P2 — IntentQueue (per-branch intent logs + global status sidecar)
+│   │   ├── commit_flush.py       #   P2 — commit FLUSHING phase (plan, flush, partial report)
 │   │   ├── layout.py, fsutil.py  #   `.forkvault/` layout; atomic writes, safe joins
 │   │   ├── ids.py, clock.py      #   injected IdProvider / Clock (only place randomness/time live)
 │   │   └── errors.py             #   error hierarchy + stable codes (§15)
 │   ├── policy/                   # P1 — forkvault.yaml schema, loader, evaluation engine
 │   │   ├── schema.py, loader.py, engine.py, matchers.py
-│   │   └── budget.py             #   pure budget evaluators (pricing, step/token/USD caps)
+│   │   ├── budget.py             #   pure budget evaluators (pricing, step/token/USD caps)
+│   │   └── ledger.py             #   P2 — RunLedger: per-run spend, caps, persisted run.json
 │   ├── fs/                       # P1 — workspace staging
 │   │   ├── paths.py              #   FS-aware escape checks: safe joins, symlink targets, case collisions
 │   │   ├── tree.py               #   flat path map ⇄ Merkle Tree objects
@@ -91,23 +99,29 @@ forkvault/
 │   │   ├── sqlite_diff.py, sqlite_apply.py, authorizer.py, codec.py, sql.py
 │   │   ├── surface.py            #   `DbSurface` (Surface protocol implementation)
 │   │   └── postgres_adapter.py   #   P5 optional (extra: [postgres])
-│   ├── proc/                     # P2 — policy-gated subprocess runner
-│   │   ├── runner.py, env.py, argv.py
-│   ├── egress/                   # P3 — outbound HTTP firewall + staging
+│   ├── proc/                     # P2 — the ONLY module that spawns processes
+│   │   ├── runner.py             #   ProcRunner: gate → approve → spawn (argv, no shell) → capture
+│   │   ├── env.py                #   scrubbed child env: passthrough, canaries, proxy + base-URL vars
+│   │   └── argv.py               #   argv validation, live-root / `..` reference checks
+│   ├── egress/                   # P2 (pulled forward from P3) — outbound HTTP firewall + staging
 │   │   ├── gate.py               #   EgressGate: the ONLY egress decision point
 │   │   ├── transport.py          #   httpx AsyncBaseTransport → gate
-│   │   ├── proxy.py              #   aiohttp loopback proxy (HTTP + CONNECT) → gate
-│   │   ├── tls.py                #   optional ephemeral CA (extra: [tls])
-│   │   ├── intents.py, synthetic.py, cassette.py, flush.py
-│   ├── shield/                   # P2/P3 — secret shield + budget gate
-│   │   ├── patterns.py, scanner.py, canary.py, budget.py
+│   │   ├── proxy.py, wire.py     #   asyncio-streams loopback proxy (HTTP, CONNECT, base-URL) → gate
+│   │   ├── upstream.py           #   the ONLY httpx client that reaches the network
+│   │   ├── reads.py, cassette.py #   GET/HEAD passthrough / record / replay
+│   │   ├── synthetic.py, bindings.py, flush.py
+│   │   └── tls.py                #   (deferred, §17.5) optional ephemeral CA (extra: [tls])
+│   ├── shield/                   # P2 — secret shield (budget lives in policy/)
+│   │   ├── patterns.py           #   built-in rules, entropy heuristic, canary/placeholder regexes
+│   │   ├── known.py              #   known secret set, canary minting, encoded needles
+│   │   └── scanner.py            #   `Shield`: scan, redact, placeholders, bound-host injection
 │   ├── telemetry/                # P1 — event models (JSON contract), bus, JSONL sink
 │   │   ├── events.py, bus.py, sink_jsonl.py, schema_export.py (P4)
 │   ├── adapters/                 # integration surfaces (protocol-agnostic)
 │   │   ├── tools.py              #   P1 @vault.tool decorator + ToolContext
 │   │   └── mcp_server.py         #   P5 optional thin MCP wrapper (extra: [mcp])
 │   ├── agents/
-│   │   ├── scripted.py           #   P1–P4 deterministic scripted agent (tests, demos)
+│   │   ├── scripted.py           #   P2 — deterministic scripted agent (tests, demos)
 │   │   └── anthropic_agent.py    #   P5 live Claude agent loop (extra: [anthropic])
 │   ├── server/                   # P4 — FastAPI REST + WebSocket for the Cockpit
 │   │   ├── app.py, routes.py, ws.py, auth.py
@@ -461,7 +475,7 @@ class DbAdapter(Protocol):
 All traffic funnels to `EgressGate.decide(request) -> GateResult`. Two entry points:
 - **In-process:** `ToolContext.http` is an `httpx.AsyncClient` with `ForkVaultTransport`
   (sees plaintext before TLS).
-- **Subprocesses:** loopback `aiohttp` proxy on `127.0.0.1:<ephemeral>`; child env gets
+- **Subprocesses:** loopback asyncio-streams proxy on `127.0.0.1:<ephemeral>` (§19); child env gets
   `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`; `NO_PROXY` cleared. HTTPS `CONNECT`: with
   `tls_intercept: false`, only host-level gating (mutating-ness unknown ⇒ only hosts in
   `http.opaque_tunnel_hosts` may tunnel); with `tls_intercept: true`, terminate TLS with a per-run
@@ -753,17 +767,17 @@ unknown `type`s.
 | `branch.rolled_back` | 1 | `from_node, to_node, discarded_intents[]` |
 | `branch.status_changed` | 1 | `from, to, reason` |
 | `db.delta` | 2 | `db, deltas: DbDelta[], truncated, tables_touched[]` |
-| `proc.started` / `proc.exited` | 2 | `argv_normalized, cwd_rel` / `exit_code, duration_ms, stdout_blob?, stderr_blob?` |
+| `proc.started` / `proc.exited` | 2 | `argv_normalized, cwd_rel` / `exit_code, duration_ms, stdout_blob?, stderr_blob?, timed_out, truncated` |
 | `secret.detected` | 2/3 | `surface, finding: SecretFinding, action_taken: block\|redact\|warn, canary: bool` |
-| `http.read` | 3 | `method, url, mode, status, cassette_hit` |
-| `http.intent.staged` | 3 | `intent_id, intent: HttpIntent, synthetic_status` |
-| `approval.requested` / `approval.resolved` | 3 | `approval_id, subject, decision_id` / `approved, by, reason` |
-| `budget.updated` | 3 | `spent{usd, input_tokens, output_tokens, steps, intents}, remaining{...}` |
-| `budget.exceeded` | 3 | `cap, limit, attempted` |
+| `http.read` | 2 | `method, url, mode, status, cassette_hit` |
+| `http.intent.staged` | 2 | `intent_id, intent: HttpIntent, synthetic_status` |
+| `approval.requested` / `approval.resolved` | 2 | `approval_id, subject, decision_id, rule_id` / `approval_id, approved, by, reason` |
+| `budget.updated` | 2 | `spent{usd, input_tokens, output_tokens, steps, intents}, remaining{...}` |
+| `budget.exceeded` | 2 | `cap, limit, attempted` |
 | `drift.detected` | 3 | `surface, paths_or_tables[]` |
 | `commit.prepared` | 1–3 | `commit_id, plan{fs, db, intents}` |
-| `commit.intent_flushed` | 3 | `commit_id, intent_id, status, attempt` |
-| `commit.completed` / `commit.failed` / `commit.partial` | 1–3 | `commit_id, new_baseline?` / `code, reason` / `flushed[], pending[]` |
+| `commit.intent_flushed` | 2 | `commit_id, intent_id, status, attempt, ok` |
+| `commit.completed` / `commit.failed` / `commit.partial` | 1–3 | `commit_id, new_baseline?` / `code, reason` / `flushed[], pending[]` (critical) |
 | `integrity.violation` | 1 | `object_id, expected, actual` (critical) |
 
 ---
@@ -822,12 +836,12 @@ Base `ForkVaultError(code: str, message: str, context: dict)`; codes are stable 
 | `PolicyDeniedError` | `FV-POL` | rule matched deny / default deny |
 | `PathEscapeError` (⊂ PolicyDenied) | `FV-FS` | 001 `..`/ADS/reserved/symlink escape, 002 case collision |
 | `FsError` | `FV-FS` | 005 generic, 006 symlink not creatable, 007 reflink unavailable, 008 replace failed |
-| `SecretLeakBlockedError` (⊂ PolicyDenied) | `FV-SEC` | finding on egress, canary observed |
+| `SecretLeakBlockedError` (⊂ PolicyDenied) | `FV-SEC` | 001 secret finding (args, env, egress), 002 canary observed on egress (critical) |
 | `BudgetExceededError` (⊂ PolicyDenied) | `FV-BUD` | 001 any cap, 002 unknown model price |
-| `ApprovalRequiredError` / `ApprovalRejectedError` | `FV-APR` | non-interactive mode, timeout |
+| `ApprovalRequiredError` / `ApprovalRejectedError` | `FV-APR` | 001 required, no broker / 002 rejected, timed out, non-interactive |
 | `DbError` | `FV-DB` | 000 generic, 003 altered table, 004 rowid column clash, 005 unknown alias |
 | `DbDeniedError` (⊂ PolicyDenied) | `FV-DB` | 001 row limit, 002 authorizer denial / table rules |
-| `EgressError` | `FV-HTTP` | replay miss, CONNECT denied, flush failure |
+| `EgressError` | `FV-HTTP` | 001 malformed request / bad base URL, 002 body too large, 003 upstream unreachable, 004 replay miss, 005 flush failed with 0 sends, 006 unresolved binding placeholder, 007 proxy failed to start |
 | `DriftDetectedError` | `FV-COMMIT-001` | live world changed since baseline |
 | `CommitPartialError` | `FV-COMMIT-002` | partial flush (carries flushed/pending ids) |
 | `CommitFailedError` | `FV-COMMIT-003` | illegal journal transition, foreign prepared handle |
@@ -870,13 +884,13 @@ WebSocket checks `Origin`. REST `/api/v1`: `GET runs`, `GET runs/{id}/events?aft
 
 - **Scope.** By request, the SQLite surface (§6.2) was delivered in Phase 1 together with the FS
   surface, so checkpoints, rollback, fork, and commit already cover FS + DB. Not yet built:
-  `core/index.py` (I-11 holds trivially: there is no index), `agents/scripted.py` (tests drive
-  steps directly), `proc/`, `egress/`, `shield/` (Phases 2–3).
+  `core/index.py` (I-11 holds trivially: there is no index). `proc/`, `egress/`, `shield/`, and
+  `agents/scripted.py` arrived in Phase 2 (§19).
 - **Wiring.** `forkvault/runtime.py` builds `Services` + surfaces; `core` reaches surfaces only via
   the `Surface` protocol. `ToolContext` lives in `core/context.py` (re-exported by
   `adapters/tools.py`); `ctx.db(alias)` reaches the DB surface through a `DbConnectionProvider`
   protocol.
-- **INTERCEPT in Phase 1.** `tool.call`/`db.execute` are allowed (enforcement is per surface
+- **INTERCEPT in Phase 1** (superseded by §19 for proc/http/llm/approvals). `tool.call`/`db.execute` are allowed (enforcement is per surface
   operation); `fs.write`/`fs.delete` use path policy; `proc.exec` uses command policy (no spawning
   until Phase 2); `http.request`/`llm.call` are denied until their phases. `require_approval`
   verdicts are denied (`FV-APR-001`) until the `ApprovalBroker` exists (fail closed).
@@ -900,3 +914,98 @@ WebSocket checks `Origin`. REST `/api/v1`: `GET runs`, `GET runs/{id}/events?aft
 - **Integrity.** Any `IntegrityError` during a branch operation emits `integrity.violation`
   (critical) and sets the branch `quarantined`; quarantined branches refuse steps, rollbacks, and
   commits. Nothing is auto-repaired.
+
+---
+
+## 19. Phase 2 implementation notes (normative where they refine earlier sections)
+
+- **Scope.** Phase 2 delivered the subprocess surface (`proc/`), the Secret Shield (`shield/`),
+  and, pulled forward from Phase 3, the egress engine (`egress/`): gate, loopback proxy,
+  in-process transport, GET passthrough/record/replay, intent staging, and commit-time flush with
+  partial-commit recovery. The approval broker and budget ledger are also wired into `runtime.py`.
+  HTTPS interception stays deferred (§17.5). The Phase 3 gate items that are already covered by
+  tests are the intent flush ordering and idempotency keys, replay miss ⇒ deny, encoded-secret
+  blocking, COMMIT_FAILED/PARTIAL, and proxy/transport decision parity.
+- **Lifecycle split.** `core/lifecycle.py` keeps START/INTERCEPT/STAGE. `core/intercept.py` builds
+  subjects, policy verdicts, and the argument secret scan. `core/step_commit.py` is CHECKPOINT
+  (state digest including `http_root`, LLM usage reconcile, deferred events, `budget.updated`).
+  `core` reaches `proc`/`egress` only through the `core/exchange.py` protocols (`Providers` on the
+  `ToolContext`); `runtime.py` injects the implementations.
+- **Sticky denial.** Any denial raised inside a step (proxy, gate, runner, budget) is recorded on
+  the `StepScope` (first one wins). The step is denied even if the tool or child process swallows
+  the 403, so a denied step never creates a Node. Events produced inside a step are deferred and
+  emitted only when the step checkpoints.
+- **Intent log and status.** `StateDigest.http_root` is the id of an `fv.intentlog.v1` object
+  (per branch, content-addressed, so fork and rollback come for free). Flush status is mutable and
+  so is **not** hashed. It lives in a global sidecar, `.forkvault/intents.json`
+  (`staged | discarded | approved | flushed`), keyed by intent id. Rollback marks the discarded
+  suffix `discarded` and emits it in `branch.rolled_back.discarded_intents`. `verify` checks that
+  every intent in a log is present and hashes correctly.
+- **Commit with intents.** PREPARE (FS, DB) → `FLUSHING` (one journal write per send, in intent
+  order, with `Idempotency-Key: fv-<hash of intent content>` and bound-host injection) →
+  `FINALIZING` → `DONE`. If the first send fails, nothing was sent: the journal goes
+  `FLUSHING → ABORTED`, surfaces roll back, and the error is `EgressError FV-HTTP-005`
+  (= `COMMIT_FAILED`, live world unchanged). If send *k > 0* fails, FS/DB are finalized (the
+  flushed intents may depend on them), the journal goes `PARTIAL`, `commit.partial` is emitted as
+  `critical`, and `CommitPartialError` carries `flushed[]`/`pending[]`. Retrying the commit flushes
+  only the pending intents. `recover()` in `FLUSHING` redoes FS/DB idempotently, records the sends
+  the journal shows as flushed, and ends `PARTIAL`.
+- **Proxy.** It is implemented with asyncio streams (`egress/proxy.py` + `wire.py`), not aiohttp.
+  aiohttp is used only by the test mock upstream. It listens on `127.0.0.1:<ephemeral>` and runs in
+  a background thread started on first use. Each step gets a routing token: in proxy mode the
+  child's `HTTP_PROXY` carries it as `http://fv:<token>@127.0.0.1:<port>`. In base-URL mode
+  (`--base-url NAME=URL` / `ctx.run(..., base_urls=...)`), `NAME` is set to
+  `http://127.0.0.1:<port>/__fv/<token>/<scheme>/<host>/<path>`. A base-URL request that arrives in
+  absolute form (the client also honours `HTTP_PROXY`) is unwrapped to the same route. Requests
+  without a live token get a 407 or 403 and are never forwarded. `NO_PROXY` is set to empty in the
+  child env, and lowercase `*_proxy` variants are set on POSIX. Bodies are capped (`MAX_BODY`,
+  413).
+- **Base-URL overrides are per call, not YAML.** Adding a key to the policy schema changes the
+  `fv.policy.v1` default digest (a golden vector), so overrides are an API/CLI argument.
+- **Secrets on egress.** A canary (`fvcanary_` + 12 hex of `H(["fv-canary", run_id, name])`) is
+  blocked with `FV-SEC-002` (critical) unless the request targets a host bound to that secret. In
+  that case the canary becomes the placeholder `{{fv:secret:NAME}}`: a staged intent stores the
+  placeholder, never the value, and the real value is injected only when forwarding a GET or at
+  flush. A placeholder addressed to an unbound host is blocked (`FV-SEC-001`). Raw secrets
+  (literal or URL/base64/hex encoded) follow `secrets.on_detect`. On egress, `warn` behaves like
+  `redact`, because forwarding a secret with only a warning would violate I-10.
+- **Entropy heuristic.** A candidate token must contain both a digit and a letter, in addition to
+  the length and entropy thresholds. This avoids false positives on header values such as
+  `application/x-www-form-urlencoded`.
+- **Subprocesses.** Argv only (`shell=False`). Before spawning, the policy engine denies
+  shell-interpreter forms (`sh -c`, `cmd /c`, `powershell -Command`, unless
+  `commands.allow_shell`), and `proc/argv.py` denies argv that references the live root or
+  escapes the workspace with `..`. The child env is built
+  from scratch:
+  - only `commands.env.passthrough` variables, with secrets replaced by canaries;
+  - secret-looking values with no known canary are dropped;
+  - proxy and base-URL variables are added.
+
+  On Windows, the passthrough list must include `SYSTEMROOT` for Python and most tools to start.
+  stdout/stderr are capped at 1 MiB each (stored as CAS blobs, `truncated` flag). On timeout, only
+  the direct child is killed (no process-group kill yet), and the result is a `tool_error`
+  checkpoint. The FS changes a child makes are picked up by the normal workspace scan.
+  `db/surface.py` detects external writers (file size/mtime/change counter/WAL signature taken at
+  step start) and then takes a full digest. It applies table policy after the fact
+  (`readonly_tables`/`deny_tables` ⇒ step aborted, branch DB rebuilt).
+- **Approvals.** `require_approval` verdicts (commands, HTTP methods/hosts, commit) go to the
+  `ApprovalBroker`. The broker is chosen from `approvals.mode`:
+  - `interactive` (TTY prompt; with no TTY it denies with `by: non_interactive`);
+  - `auto_deny`;
+  - `auto_approve` (refused unless `FORKVAULT_TEST=1`);
+  - an injected `CallbackBroker`.
+
+  Every broker runs under `approvals.timeout_seconds`. A timeout or a broker exception denies
+  (`FV-APR-002`). Approval ids are deterministic. Rules with `surface: db` deny writes and DDL
+  inside a step, because in-step SQL cannot pause for a human (fail closed).
+- **Budget.** `policy/ledger.py` (`RunLedger`, persisted to `runs/<id>/run.json`) replaces the
+  planned `shield/budget.py`. Steps and wall time are checked at START (a halted branch creates no
+  Node). Staged intents are checked at the gate. LLM calls are pre-checked at worst case and
+  reconciled at CHECKPOINT using the model the response reports. An unknown model is denied
+  (`FV-BUD-002`).
+- **Cassettes** (`.forkvault/cassettes/`) are self-contained JSON with the response body inline
+  as base64, so they can be shared across vaults and are not tied to the vault's CAS.
+- **Events added.** `proc.started`, `proc.exited`, `secret.detected`, `http.read`,
+  `http.intent.staged`, `approval.requested`, `approval.resolved`, `budget.updated`,
+  `commit.intent_flushed`, `commit.partial` (§12.2). `EventBus.emit` is thread-safe: the proxy
+  thread and the step thread share one gap-free `seq`.

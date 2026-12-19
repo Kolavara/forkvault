@@ -2,46 +2,42 @@
 
 Denied and aborted steps create no Node. A tool's own exception is not a policy failure: it is
 captured into a structured ``tool_error`` result and the step checkpoints with that outcome.
+Budget exhaustion (START, the LLM pre-check, or the intent cap) halts the branch, also without a
+Node; actual spend above a cap after reconcile checkpoints the step and then halts the branch.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal
 from types import TracebackType
 from typing import Any, Literal, TypeVar
 
 from pydantic import JsonValue
 
-from forkvault.core.context import DbConnectionProvider, ToolContext
+from forkvault.core.approval import ApprovalSubject
+from forkvault.core.context import DbConnectionProvider, Providers, ToolContext
 from forkvault.core.errors import (
+    ApprovalRejectedError,
     BranchStateError,
     BudgetExceededError,
-    ConcurrencyError,
     ForkVaultError,
-    PathEscapeError,
     PolicyDeniedError,
 )
-from forkvault.core.hashing import TAG_BLOB, TAG_DECISION, canonical_bytes, digest
-from forkvault.core.models import (
-    ActionDigest,
-    ActionKind,
-    Branch,
-    Node,
-    NodeMeta,
-    StateDigest,
-    StepRecord,
-    Usage,
-)
-from forkvault.core.relpath import normalize_rel_path
+from forkvault.core.hashing import TAG_BLOB, canonical_bytes, digest
+from forkvault.core.intercept import Adapter, evaluate, llm_args, subject_of
+from forkvault.core.models import ActionDigest, ActionKind, Branch, Node
+from forkvault.core.scan_writes import scan_file_writes
 from forkvault.core.services import Services
+from forkvault.core.step_commit import Staged, checkpoint, halt_branch
 from forkvault.core.surface import StepScope, Surface, SurfaceResult
-from forkvault.policy.engine import PolicyEngine, Verdict
 from forkvault.telemetry.events import Severity
 
 T = TypeVar("T")
 StepStatus = Literal["ok", "tool_error", "denied", "aborted", "halted"]
-Adapter = Literal["tool", "proc", "http", "mcp", "agent"]
+
+__all__ = ["ActionRequest", "Adapter", "StepResult", "ToolErrorCapture", "run_step"]
 
 
 @dataclass(frozen=True)
@@ -90,23 +86,6 @@ class ToolErrorCapture:
         return True
 
 
-def intercept(engine: PolicyEngine, request: ActionRequest) -> Verdict:
-    """Pre-execution policy for the action envelope (fail closed for unsupported kinds)."""
-    if request.kind in ("fs.write", "fs.delete"):
-        try:
-            return engine.write(normalize_rel_path(request.target))
-        except PathEscapeError as exc:
-            return Verdict("fs", "deny", exc.rule_id, exc.message)
-    if request.kind == "proc.exec":
-        argv = request.args.get("argv")
-        if not isinstance(argv, list | tuple) or not all(isinstance(a, str) for a in argv):
-            return Verdict("proc", "deny", "builtin.argv", "proc.exec requires an argv list")
-        return engine.command([str(a) for a in argv])
-    if request.kind in ("tool.call", "db.execute"):
-        return Verdict("fs", "allow", "builtin.tool_call", "gated per surface operation")
-    return Verdict("fs", "deny", "builtin.unsupported", f"{request.kind} is not available yet")
-
-
 def _abort(surfaces: list[Surface], scope: StepScope) -> list[str]:
     for surface in reversed(surfaces):
         surface.abort(scope)
@@ -119,6 +98,7 @@ class _Step:
     branch: Branch
     seq: int
     action: ActionDigest
+    worst_case: Decimal = Decimal(0)
 
     @property
     def branch_name(self) -> str:
@@ -163,6 +143,10 @@ class _Step:
         self.emit("step.aborted", data, severity="warn")
         return StepResult("aborted", error=exc.to_result())
 
+    def halted(self, exc: BudgetExceededError) -> StepResult[Any]:
+        halt_branch(self.svc, self.branch_name, exc)
+        return StepResult("halted", error=exc.to_result())
+
 
 def run_step[T](
     svc: Services,
@@ -178,51 +162,60 @@ def run_step[T](
                 context={"branch": branch_name, "status": branch.status},
             )
         parent = svc.node(branch.head)
-        args_hash = digest(TAG_BLOB, canonical_bytes(dict(request.args)))
-        action = ActionDigest(kind=request.kind, target=request.target, args_hash=args_hash)
+        hashed_args = svc.scanner.redact_args(request.args) if svc.scanner else dict(request.args)
+        args_hash = digest(TAG_BLOB, canonical_bytes(hashed_args))
+        target = svc.scanner.redact(request.target) if svc.scanner else request.target
+        action = ActionDigest(kind=request.kind, target=target, args_hash=args_hash)
         step = _Step(svc, branch, parent.seq + 1, action)
         step.emit("step.started", {"action": {"kind": action.kind, "target": action.target}})
         try:
-            svc.engine.budget.check_steps(step.seq)
+            svc.ledger.check_start(step.seq)
         except BudgetExceededError as exc:
-            svc.bus.emit("budget.exceeded", _budget_data(exc), branch=branch_name, severity="warn")
-            svc.set_status(branch, "halted", exc.code)
-            return StepResult("halted", error=exc.to_result())
-        return _intercept_and_stage(step, branch.head, parent, request, fn)
-
-
-def _budget_data(exc: BudgetExceededError) -> dict[str, JsonValue]:
-    return {
-        "cap": str(exc.context.get("cap")),
-        "limit": exc.context.get("limit"),
-        "attempted": exc.context.get("attempted"),
-    }
+            return step.halted(exc)
+        return _intercept_and_stage(step, parent, request, fn)
 
 
 def _intercept_and_stage[T](
-    step: _Step,
-    parent_id: str,
-    parent: Node,
-    request: ActionRequest,
-    fn: Callable[[ToolContext], T],
+    step: _Step, parent: Node, request: ActionRequest, fn: Callable[[ToolContext], T]
 ) -> StepResult[T]:
     svc = step.svc
     step.emit(
         "action.intercepted",
         {"action": step.action.model_dump(mode="json"), "adapter": request.adapter},
     )
-    verdict = intercept(svc.engine, request)
-    decision = svc.engine.decision(verdict, step.action)
-    decision_id = svc.store.put_model(TAG_DECISION, decision)
-    step.emit(
-        "policy.decided", {"decision": decision.model_dump(mode="json"), "decision_id": decision_id}
-    )
-    if verdict.effect != "allow":
-        code = "FV-APR-001" if verdict.effect == "require_approval" else "FV-POL-001"
+    inter = evaluate(svc, request, step.action, step.emit)
+    verdict, decision_id = inter.verdict, inter.decision_id
+    if verdict.denied:
+        code = "FV-SEC-001" if inter.secret_block else "FV-POL-001"
+        code = "FV-BUD-002" if verdict.surface == "budget" else code
         return step.denied(code, verdict.reason, verdict.rule_id, decision_id)
     scope = StepScope(
         step.branch_name, step.seq, parent.state, svc.layout.workspace(step.branch_name)
     )
+    if (llm := llm_args(request.args)) is not None and request.kind == "llm.call":
+        try:
+            step.worst_case = svc.ledger.precheck_llm(
+                llm.model, llm.est_input_tokens, llm.max_tokens
+            )
+        except BudgetExceededError as exc:
+            return step.halted(exc)
+    if verdict.effect == "require_approval":
+        subject = subject_of(request, svc.scanner)
+        item = ApprovalSubject(
+            verdict.surface, subject, verdict.rule_id, verdict.reason, decision_id
+        )
+        resolution = svc.approvals.ask(step.branch_name, step.seq, item)
+        if not resolution.approved:
+            rejected = ApprovalRejectedError(resolution.reason)
+            return step.denied(rejected.code, resolution.reason, verdict.rule_id, decision_id)
+        scope.approved.add(subject)
+    return _stage(step, scope, parent, decision_id, fn)
+
+
+def _stage[T](
+    step: _Step, scope: StepScope, parent: Node, decision_id: str, fn: Callable[[ToolContext], T]
+) -> StepResult[T]:
+    svc = step.svc
     begun: list[Surface] = []
     capture = ToolErrorCapture()
     value: T | None = None
@@ -230,10 +223,15 @@ def _intercept_and_stage[T](
         for surface in svc.surfaces:
             surface.begin_step(scope)
             begun.append(surface)
-        ctx = ToolContext(scope, svc.engine, _db_provider(svc))
+        ctx = ToolContext(scope, svc.engine, _db_provider(svc), Providers(svc.proc, svc.http))
         with capture:
             value = fn(ctx)
+        _raise_sticky_denial(scope)
         results: dict[str, SurfaceResult] = {s.name: s.collect(scope) for s in svc.surfaces}
+        scan_file_writes(svc, results["fs"].deltaset, step.emit)  # may deny: reverted below
+    except BudgetExceededError as exc:
+        _abort(begun, scope)
+        return step.halted(exc)
     except PolicyDeniedError as exc:
         _abort(begun, scope)
         return step.denied(exc.code, exc.message, exc.rule_id, decision_id)
@@ -242,8 +240,20 @@ def _intercept_and_stage[T](
     except BaseException:
         _abort(begun, scope)
         raise
-    staged = _Staged(scope, parent_id, parent, decision_id, results, capture)
-    return _checkpoint(step, staged, value)
+    error = capture.error or scope.tool_error
+    staged = Staged(scope, parent, decision_id, results, error, step.worst_case)
+    outcome = checkpoint(svc, step.branch, step.action, staged)
+    if isinstance(outcome, ForkVaultError):
+        return step.aborted(outcome, _abort(svc.surfaces, scope))
+    if error is not None:
+        return StepResult("tool_error", node_id=outcome, value=value, error=error)
+    return StepResult("ok", node_id=outcome, value=value)
+
+
+def _raise_sticky_denial(scope: StepScope) -> None:
+    """A denial recorded by the gate or runner denies the step even if the tool swallowed it."""
+    if scope.denial is not None:
+        raise scope.denial
 
 
 def _db_provider(svc: Services) -> DbConnectionProvider | None:
@@ -252,70 +262,3 @@ def _db_provider(svc: Services) -> DbConnectionProvider | None:
             provider: DbConnectionProvider = surface  # type: ignore[assignment]
             return provider
     return None
-
-
-@dataclass(frozen=True)
-class _Staged:
-    scope: StepScope
-    parent_id: str
-    parent: Node
-    decision_id: str
-    results: dict[str, SurfaceResult]
-    capture: ToolErrorCapture
-
-
-def _checkpoint[T](step: _Step, staged: _Staged, value: T | None) -> StepResult[T]:
-    scope, parent_id, parent = staged.scope, staged.parent_id, staged.parent
-    results, capture = staged.results, staged.capture
-    svc = step.svc
-    outcome: Literal["ok", "tool_error"] = "ok" if capture.error is None else "tool_error"
-    state = StateDigest.build(results["fs"].root, results["db"].root, parent.state.http_root)
-    record = StepRecord(
-        seq=step.seq,
-        action=step.action,
-        decisions=(staged.decision_id,),
-        fs_deltas=results["fs"].deltaset,
-        db_deltas=results["db"].deltaset,
-        intents_added=(),
-        outcome=outcome,
-        usage=Usage(),
-    )
-    node = Node(kind="step", parents=(parent_id,), state=state, step=record)
-    node_id = svc.put_node(node)
-    branch = step.branch.model_copy(update={"head": node_id})
-    try:
-        svc.refs.update_branch(branch, step.branch.generation)  # CAS on generation (I-07)
-    except ConcurrencyError as exc:
-        return step.aborted(exc, _abort(svc.surfaces, scope))
-    for surface in svc.surfaces:
-        surface.release(scope)
-    _write_meta(svc, node_id, step.branch_name)
-    for result in results.values():
-        for event_type, data in result.events:
-            svc.bus.emit(
-                event_type, data, branch=step.branch_name, step_seq=step.seq, node_id=node_id
-            )
-    counts: dict[str, JsonValue] = {
-        "fs": results["fs"].count,
-        "db": results["db"].count,
-        "intents": 0,
-    }
-    checkpoint: dict[str, JsonValue] = {
-        "parents": [parent_id],
-        "state": state.model_dump(mode="json"),
-        "counts": counts,
-        "outcome": outcome,
-    }
-    step.emit("checkpoint.created", checkpoint, node_id=node_id)
-    if capture.error_type is not None:
-        return StepResult("tool_error", node_id=node_id, error=capture.error)
-    return StepResult("ok", node_id=node_id, value=value)
-
-
-def _write_meta(svc: Services, node_id: str, branch: str) -> None:
-    meta = NodeMeta(
-        node_id=node_id, run_id=svc.run_id, created_at=svc.clock.now(), branch_at_creation=branch
-    )
-    path = svc.layout.meta / f"{node_id.removeprefix('sha256:')}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(meta.model_dump_json(), encoding="utf-8")

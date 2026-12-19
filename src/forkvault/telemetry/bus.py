@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
@@ -44,6 +45,7 @@ class EventBus:
         self._clock = clock
         self._sinks = list(sinks)
         self._seq = 0
+        self._lock = threading.RLock()  # the egress proxy thread emits too
 
     def add_sink(self, sink: EventSink) -> None:
         self._sinks.append(sink)
@@ -68,19 +70,20 @@ class EventBus:
             raise ForkVaultError(
                 "invalid telemetry event", code="FV-TEL-001", context={"type": event_type}
             ) from exc
-        self._seq += 1
-        event = EventEnvelope(
-            event_id=event_id(self.run_id, self._seq),
-            seq=self._seq,
-            ts=format_ts(self._clock.now()),
-            run_id=self.run_id,
-            branch=branch,
-            step_seq=step_seq,
-            node_id=node_id,
-            type=event_type,
-            severity=severity,
-            data=data,
-        )
-        for sink in self._sinks:
-            sink.write(event)
+        with self._lock:
+            self._seq += 1
+            event = EventEnvelope(
+                event_id=event_id(self.run_id, self._seq),
+                seq=self._seq,
+                ts=format_ts(self._clock.now()),
+                run_id=self.run_id,
+                branch=branch,
+                step_seq=step_seq,
+                node_id=node_id,
+                type=event_type,
+                severity=severity,
+                data=data,
+            )
+            for sink in self._sinks:
+                sink.write(event)
         return event

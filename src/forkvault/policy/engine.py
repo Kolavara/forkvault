@@ -6,12 +6,13 @@ Built-in rules (path escape, budget) are evaluated before user rules and cannot 
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from forkvault.core.errors import PolicyDeniedError
-from forkvault.core.models import ActionDigest, Effect, PolicyDecision, Surface
+from forkvault.core.models import ActionDigest, Effect, PolicyDecision, SecretFinding, Surface
 from forkvault.policy.budget import BudgetEvaluator
 from forkvault.policy.loader import LoadedPolicy
 from forkvault.policy.matchers import (
@@ -24,6 +25,8 @@ from forkvault.policy.matchers import (
 from forkvault.policy.schema import CommandRule, DatabaseCfg
 
 DbOp = Literal["read", "write", "ddl", "attach", "transaction", "pragma"]
+READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_WRITE_OPS = frozenset({"insert", "update", "delete"})
 
 
 @dataclass(frozen=True)
@@ -103,10 +106,25 @@ class PolicyEngine:
         )
         for key, effect, rules in ordered:
             if (i := first_regex([r.pattern for r in rules], text)) is not None:
+                if effect == "allow" and (approval := self._proc_approval(text)) is not None:
+                    return approval
                 return Verdict("proc", effect, f"commands.{key}[{i}]", rules[i].reason)
         if cmds.default == "allow":
+            if (approval := self._proc_approval(text)) is not None:
+                return approval
             return _allow("proc", "commands.default", "unmatched command (default: allow)")
         return _deny("proc", "commands.default", "unmatched command (default: deny)")
+
+    def _proc_approval(self, text: str) -> Verdict | None:
+        for i, rule in enumerate(self.policy.approvals.required_for):
+            if (
+                rule.surface == "proc"
+                and rule.pattern is not None
+                and re.search(rule.pattern, text)
+            ):
+                rule_id = f"approvals.required_for[{i}]"
+                return Verdict("proc", "require_approval", rule_id, "command requires approval")
+        return None
 
     # ------------------------------------------------------------------ databases
     def db_access(self, alias: str, table: str | None, op: DbOp) -> Verdict:
@@ -115,10 +133,25 @@ class PolicyEngine:
             return _deny("db", "databases", f"undeclared database {alias!r}")
         if op in ("attach", "transaction"):
             return _deny("db", f"builtin.db_{op}", f"{op} statements are managed by ForkVault")
+        if (approval := self._db_approval(op)) is not None:
+            return approval
         if op == "ddl":
             effect: Effect = "allow" if cfg.allow_ddl else "deny"
             return Verdict("db", effect, f"databases[{alias}].allow_ddl", f"DDL {effect}")
         return self._table_access(cfg, table or "", op)
+
+    def _db_approval(self, op: DbOp) -> Verdict | None:
+        """In-step SQL cannot pause for a human, so an approval rule denies (fail closed)."""
+        if op not in ("ddl", "write"):
+            return None
+        for i, rule in enumerate(self.policy.approvals.required_for):
+            if rule.surface != "db":
+                continue
+            ops = set(rule.ops) if rule.ops is not None else {"ddl", *_WRITE_OPS}
+            if (op == "ddl" and "ddl" in ops) or (op == "write" and ops & _WRITE_OPS):
+                reason = f"database {op} requires approval, which in-step SQL cannot obtain"
+                return _deny("db", f"approvals.required_for[{i}]", reason)
+        return None
 
     @staticmethod
     def _table_access(cfg: DatabaseCfg, table: str, op: DbOp) -> Verdict:
@@ -138,7 +171,32 @@ class PolicyEngine:
             return _deny("db", rule, f"{changed} rows changed; limit is {limit}")
         return _allow("db", rule, "row change count within limit")
 
-    # ------------------------------------------------------------------ http (Phase 3 users)
+    # ------------------------------------------------------------------ http
+    def http_request(self, host: str, method: str) -> Verdict:
+        """Host gate, then method class: reads per ``read_mode``; mutations staged (§6.3)."""
+        verdict = self.host(host)
+        if verdict.denied:
+            return verdict
+        method = method.upper()
+        http = self.policy.http
+        if method in READ_METHODS:
+            return self._http_read()
+        if method not in http.mutating.methods:
+            return _deny("http", "http.mutating.methods", f"method {method} is not allowed")
+        if http.mutating.mode == "deny":
+            return _deny("http", "http.mutating.mode", "mutating requests are denied")
+        for i, rule in enumerate(self.policy.approvals.required_for):
+            if rule.surface == "http" and (rule.methods is None or method in rule.methods):
+                rule_id = f"approvals.required_for[{i}]"
+                return Verdict("http", "require_approval", rule_id, f"{method} requires approval")
+        return Verdict("http", "stage", "http.mutating.mode", "mutating request is staged")
+
+    def _http_read(self) -> Verdict:
+        mode = self.policy.http.read_mode
+        if mode == "deny":
+            return _deny("http", "http.read_mode", "reads are denied (read_mode: deny)")
+        return _allow("http", "http.read_mode", f"read ({mode})")
+
     def host(self, host: str) -> Verdict:
         http = self.policy.http
         for i, pattern in enumerate(http.deny_hosts):
@@ -152,13 +210,18 @@ class PolicyEngine:
         return _deny("http", "http.default", "unmatched host (default: deny)")
 
     # ------------------------------------------------------------------ decisions
-    def decision(self, verdict: Verdict, action: ActionDigest) -> PolicyDecision:
+    def decision(
+        self,
+        verdict: Verdict,
+        action: ActionDigest,
+        findings: tuple[SecretFinding, ...] = (),
+    ) -> PolicyDecision:
         return PolicyDecision(
             surface=verdict.surface,
             action=action.action_id,
             effect=verdict.effect,
             rule_id=verdict.rule_id,
             reason=verdict.reason,
-            findings=(),
+            findings=findings,
             policy_digest=self.digest,
         )

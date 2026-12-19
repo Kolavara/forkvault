@@ -1,22 +1,26 @@
 """Commit coordinator, journal, and crash recovery (ARCHITECTURE §8). I-09 entry point.
 
-Phase 1 covers the local resources (FS + DB): PLAN → PREPARE (journal, drift check, temps / open
-DB transaction) → FINALIZE_LOCAL (DB ``COMMIT``, then FS replaces) → DONE. HTTP flush (Phase 3)
-slots in between PREPARE and FINALIZE. Any failure before FINALIZE aborts with the live world
-unchanged (``COMMIT_FAILED``).
+Last-Resource commit: PLAN → PREPARE (journal, drift check, FS temps / open DB transaction) →
+FLUSH_HTTP (staged intents in order, journaled one by one) → FINALIZE_LOCAL (DB ``COMMIT``, then
+FS replaces) → DONE. Any failure before the first successful send aborts with the live world
+unchanged (``COMMIT_FAILED``). A failure after k > 0 sends rolls the local resources back and ends
+``COMMIT_PARTIAL`` with the flushed / pending split; retrying the commit flushes only the rest.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from pydantic import JsonValue
 
+from forkvault.core.commit_flush import FlushReport, flush_intents, plan_intents, require_flusher
 from forkvault.core.errors import (
     ApprovalRequiredError,
     BranchStateError,
+    CommitPartialError,
     DriftDetectedError,
+    EgressError,
     ForkVaultError,
 )
 from forkvault.core.ids import new_commit_id
@@ -34,6 +38,7 @@ class CommitResult:
     commit_id: str
     new_baseline: str
     touched: dict[str, list[str]]
+    flushed: list[str] = field(default_factory=list)
 
 
 def _ordered(svc: Services, order: tuple[str, ...]) -> list[Surface]:
@@ -59,6 +64,11 @@ def _fail(svc: Services, journal: CommitJournal, exc: ForkVaultError) -> None:
     )
 
 
+def _abort_local(prepared: list[tuple[Surface, PreparedSurface]]) -> None:
+    for surface, handle in reversed(prepared):
+        surface.abort_commit(handle)
+
+
 def commit(svc: Services, branch_name: str, *, approved: bool) -> CommitResult:
     with svc.refs.lock(branch_name), svc.guard(branch_name):
         branch = svc.refs.read_branch(branch_name)
@@ -67,6 +77,8 @@ def commit(svc: Services, branch_name: str, *, approved: bool) -> CommitResult:
         if svc.engine.policy.commit.require_approval and not approved:
             raise ApprovalRequiredError("commit requires approval (commit.require_approval)")
         base, head = svc.node(branch.baseline), svc.node(branch.head)
+        intents = plan_intents(svc, base.state.http_root, head.state.http_root)
+        flusher = require_flusher(svc, intents)
         journal = svc.journal.begin(
             CommitJournal(
                 commit_id=new_commit_id(svc.ids),
@@ -74,6 +86,7 @@ def commit(svc: Services, branch_name: str, *, approved: bool) -> CommitResult:
                 base=branch.baseline,
                 head=branch.head,
                 surfaces=[s.name for s in svc.surfaces],
+                intents=intents,
             )
         )
         prepared: list[tuple[Surface, PreparedSurface]] = []
@@ -82,15 +95,23 @@ def commit(svc: Services, branch_name: str, *, approved: bool) -> CommitResult:
                 roots = (surface.root_of(base.state), surface.root_of(head.state))
                 prepared.append((surface, surface.prepare_commit(journal.commit_id, *roots)))
         except ForkVaultError as exc:
-            for surface, handle in reversed(prepared):
-                surface.abort_commit(handle)
+            _abort_local(prepared)
             _fail(svc, journal, exc)
             raise
         touched: dict[str, list[str]] = {s.name: h.touched for s, h in prepared}
         plan: dict[str, JsonValue] = {k: len(v) for k, v in touched.items()}
+        plan["intents"] = len(intents)
         svc.bus.emit(
             "commit.prepared", {"commit_id": journal.commit_id, "plan": plan}, branch=branch_name
         )
+        flushed: list[str] = []
+        if flusher is not None:
+            journal = svc.journal.transition(journal, "FLUSHING")
+            journal, report = flush_intents(svc, flusher, journal)
+            if not report.ok:
+                _abort_local(prepared)
+                _flush_failed(svc, journal, report)
+            flushed = report.flushed
         journal = svc.journal.transition(journal, "FINALIZING")
         by_name = {s.name: (s, h) for s, h in prepared}
         for name in FINALIZE_ORDER:
@@ -98,7 +119,31 @@ def commit(svc: Services, branch_name: str, *, approved: bool) -> CommitResult:
                 surface, handle = by_name[name]
                 surface.finalize_commit(handle)
         _complete(svc, journal)
-    return CommitResult("COMMITTED", journal.commit_id, branch.head, touched)
+    touched["http"] = flushed
+    return CommitResult("COMMITTED", journal.commit_id, branch.head, touched, flushed)
+
+
+def _flush_failed(svc: Services, journal: CommitJournal, report: FlushReport) -> None:
+    """Local resources are already rolled back. 0 sends ⇒ COMMIT_FAILED, else COMMIT_PARTIAL."""
+    reason = f"HTTP flush failed: {report.first_error}"
+    if not report.flushed:
+        exc = EgressError(reason, code="FV-HTTP-005", context={"failed": report.failed})
+        _fail(svc, journal, exc)
+        raise exc
+    pending = [i for i in journal.intents if i not in report.flushed]
+    svc.journal.transition(journal, "PARTIAL", error_code="FV-COMMIT-002")
+    flushed_json: list[JsonValue] = list(report.flushed)
+    pending_json: list[JsonValue] = list(pending)
+    svc.bus.emit(
+        "commit.partial",
+        {"commit_id": journal.commit_id, "flushed": flushed_json, "pending": pending_json},
+        branch=journal.branch,
+        severity="critical",
+    )
+    raise CommitPartialError(
+        reason + " after earlier intents were sent; local changes were rolled back",
+        context={"commit_id": journal.commit_id, "flushed": report.flushed, "pending": pending},
+    )
 
 
 def _complete(svc: Services, journal: CommitJournal) -> None:
@@ -122,24 +167,29 @@ class RecoveryAction:
 
 def recover(svc: Services) -> list[RecoveryAction]:
     """PREPARED ⇒ abort (temps removed; SQLite rolled back). FINALIZING ⇒ redo idempotently.
-    FLUSHING (Phase 3) ⇒ PARTIAL, left for a human decision."""
+    FLUSHING ⇒ local resources aborted, journal PARTIAL: the human decides (retry the commit to
+    flush only the intents that were not journaled as sent)."""
     actions: list[RecoveryAction] = []
     for journal in svc.journal.pending():
         base, head = svc.node(journal.base), svc.node(journal.head)
-        if journal.state == "PREPARED":
-            for surface in svc.surfaces:
-                roots = (surface.root_of(base.state), surface.root_of(head.state))
-                surface.recover(journal.commit_id, *roots, redo=False)
-            svc.journal.transition(journal, "ABORTED", error_code="FV-COMMIT-004")
-            actions.append(RecoveryAction(journal.commit_id, "PREPARED", "aborted"))
-        elif journal.state == "FINALIZING":
+        if journal.state == "FINALIZING":
             for surface in _ordered(svc, FINALIZE_ORDER):
                 roots = (surface.root_of(base.state), surface.root_of(head.state))
                 surface.recover(journal.commit_id, *roots, redo=True)
             with svc.refs.lock(journal.branch):
                 _complete(svc, journal)
             actions.append(RecoveryAction(journal.commit_id, "FINALIZING", "redone"))
-        else:
-            svc.journal.transition(journal, "PARTIAL", error_code="FV-COMMIT-002")
-            actions.append(RecoveryAction(journal.commit_id, journal.state, "partial"))
+            continue
+        for surface in svc.surfaces:
+            roots = (surface.root_of(base.state), surface.root_of(head.state))
+            surface.recover(journal.commit_id, *roots, redo=False)
+        if journal.state == "PREPARED":
+            svc.journal.transition(journal, "ABORTED", error_code="FV-COMMIT-004")
+            actions.append(RecoveryAction(journal.commit_id, "PREPARED", "aborted"))
+            continue
+        svc.intents.mark(list(journal.flushed), "flushed")
+        pending = [i for i in journal.intents if i not in journal.flushed]
+        svc.intents.mark(pending, "approved", unless=("flushed",))
+        svc.journal.transition(journal, "PARTIAL", error_code="FV-COMMIT-002")
+        actions.append(RecoveryAction(journal.commit_id, journal.state, "partial"))
     return actions

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
 from forkvault.core.dag import ancestry, is_ancestor, root_of
 from forkvault.core.errors import (
@@ -14,7 +14,7 @@ from forkvault.core.errors import (
     ObjectMissingError,
 )
 from forkvault.core.hashing import HASH_PREFIX, TAG_NODE, digest
-from forkvault.core.models import Branch, DeltaSet, Node, StateDigest
+from forkvault.core.models import Branch, DeltaSet, HttpIntent, Node, StateDigest
 from forkvault.core.services import Services
 
 
@@ -86,13 +86,18 @@ def rollback(svc: Services, branch_name: str, target_ref: str) -> Branch:
                 "rollback target is not an ancestor of the branch head",
                 context={"branch": branch_name},
             )
-        _materialize(svc, branch_name, svc.node(target).state)
+        target_state = svc.node(target).state
+        _materialize(svc, branch_name, target_state)
         updated = svc.refs.update_branch(
             branch.model_copy(update={"head": target}), branch.generation
         )
+        head_http = svc.node(branch.head).state.http_root
+        discarded = svc.intents.between(target_state.http_root, head_http)
+        svc.intents.mark(discarded, "discarded", unless=("flushed",))
+    discarded_json: list[JsonValue] = list(discarded)
     svc.bus.emit(
         "branch.rolled_back",
-        {"from_node": branch.head, "to_node": target, "discarded_intents": []},
+        {"from_node": branch.head, "to_node": target, "discarded_intents": discarded_json},
         branch=branch_name,
     )
     return updated
@@ -120,6 +125,7 @@ def verify(svc: Services, branch_name: str) -> VerifyReport:
             count += 1
             for surface in svc.surfaces:
                 surface.verify_objects(surface.root_of(node.state))
+            svc.intents.verify(node.state.http_root)
         expected = svc.node(branch.head).state
         roots = {s.name: s.recompute(branch_name) for s in svc.surfaces}
         actual = StateDigest.build(roots["fs"], roots["db"], expected.http_root)
@@ -136,3 +142,12 @@ def log(svc: Services, branch_name: str) -> list[tuple[str, Node]]:
 def diff(svc: Services, a_ref: str, b_ref: str) -> dict[str, DeltaSet]:
     a, b = svc.node(resolve_node(svc, a_ref)), svc.node(resolve_node(svc, b_ref))
     return {s.name: s.diff(s.root_of(a.state), s.root_of(b.state)) for s in svc.surfaces}
+
+
+def intent_diff(svc: Services, a_ref: str, b_ref: str) -> list[tuple[str, HttpIntent]]:
+    """Staged intents present in ``b``'s log but not in ``a``'s (the HTTP part of a diff)."""
+    a, b = svc.node(resolve_node(svc, a_ref)), svc.node(resolve_node(svc, b_ref))
+    return [
+        (i, svc.intents.intent(i))
+        for i in svc.intents.between(a.state.http_root, b.state.http_root)
+    ]

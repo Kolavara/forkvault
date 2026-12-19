@@ -10,7 +10,16 @@ import pytest
 import pytest_socket
 
 from forkvault.core.vault import Vault
-from fvtest import BASE_POLICY, Project, build_project, new_vault, tree_hashes
+from fvhttp import MockUpstream
+from fvtest import (
+    BASE_POLICY,
+    Project,
+    build_p2_project,
+    build_project,
+    new_p2_vault,
+    new_vault,
+    tree_hashes,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -51,5 +60,29 @@ def project(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Project]
 
 
 @pytest.fixture
-def vault(project: Project) -> Vault:
-    return new_vault(project)
+def vault(project: Project) -> Iterator[Vault]:
+    with new_vault(project) as opened:
+        yield opened
+
+
+@pytest.fixture
+def upstream() -> Iterator[MockUpstream]:
+    """Loopback mock "production" API that records every request it receives."""
+    with MockUpstream() as server:
+        yield server
+
+
+@pytest.fixture
+def p2_project(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Project]:
+    """Phase 2 project (scripts, secrets, HTTP policy) with the same live-world guard (I-09)."""
+    proj = build_p2_project(tmp_path / "p2")
+    before = tree_hashes(proj.root)
+    yield proj
+    if request.node.get_closest_marker("commits") is None:
+        assert tree_hashes(proj.root) == before, "live world mutated without a commit"
+
+
+@pytest.fixture
+def p2_vault(p2_project: Project) -> Iterator[Vault]:
+    with new_p2_vault(p2_project) as opened:
+        yield opened
