@@ -1,4 +1,4 @@
-# ForkVault — Architecture Specification (v0.1, Phase 0)
+# ForkVault — Architecture Specification (v0.2, Phase 1)
 
 > Local-first, cross-platform **Transactional Sandbox**, **Time-Travel DAG**, and **Egress Firewall**
 > for AI agents. One transactional boundary over three mutation surfaces: **Filesystem**,
@@ -52,31 +52,44 @@ forkvault/
 ├── src/forkvault/
 │   ├── __init__.py               # public facade re-exports (Phase 1: Vault, ToolContext)
 │   ├── py.typed
+│   ├── runtime.py                # P1 — wiring: builds Vault + surfaces (outside core: core never imports surfaces)
 │   ├── core/                     # P1 — DAG, CAS, hashing, lifecycle, commit coordinator
 │   │   ├── hashing.py            #   canonical JSON + domain-separated SHA-256 (§3)
+│   │   ├── relpath.py            #   pure RelPath normalization (§6.1; string-only, no FS access)
 │   │   ├── models/               #   pydantic v2 frozen models (§4), one module per concept
 │   │   ├── cas.py                #   content-addressed object store (§5)
 │   │   ├── refs.py               #   branch refs, compare-and-swap head updates, file locks
-│   │   ├── dag.py                #   ancestry, LCA, traversal
-│   │   ├── index.py              #   rebuildable SQLite index over objects (query only)
+│   │   ├── dag.py                #   ancestry, ancestor tests, traversal
+│   │   ├── index.py              #   (deferred) rebuildable SQLite index over objects (query only)
+│   │   ├── surface.py            #   `Surface` protocol + StepScope / SurfaceResult / PreparedSurface
+│   │   ├── context.py            #   `ToolContext` (in-process tool API)
+│   │   ├── services.py           #   shared service bundle, quarantine guard
 │   │   ├── lifecycle.py          #   step state machine (§7)
-│   │   ├── commit.py             #   commit coordinator + journal + recovery (§8)
-│   │   ├── vault.py              #   `Vault` facade (open/run/fork/rollback/commit)
+│   │   ├── branch_ops.py         #   fork / rollback / verify (I-04) / log / diff
+│   │   ├── journal.py            #   commit journal state machine (§8)
+│   │   ├── commit.py             #   commit coordinator + recovery (§8)
+│   │   ├── vault.py              #   `Vault` facade (step/tool/fork/rollback/commit/verify)
+│   │   ├── layout.py, fsutil.py  #   `.forkvault/` layout; atomic writes, safe joins
 │   │   ├── ids.py, clock.py      #   injected IdProvider / Clock (only place randomness/time live)
 │   │   └── errors.py             #   error hierarchy + stable codes (§15)
 │   ├── policy/                   # P1 — forkvault.yaml schema, loader, evaluation engine
 │   │   ├── schema.py, loader.py, engine.py, matchers.py
+│   │   └── budget.py             #   pure budget evaluators (pricing, step/token/USD caps)
 │   ├── fs/                       # P1 — workspace staging
-│   │   ├── paths.py              #   normalization + escape rejection (§6.1)
-│   │   ├── snapshot.py           #   tree ingest into CAS
+│   │   ├── paths.py              #   FS-aware escape checks: safe joins, symlink targets, case collisions
+│   │   ├── tree.py               #   flat path map ⇄ Merkle Tree objects
+│   │   ├── selector.py           #   tracked-path selector (include/exclude/state dir/DB files)
+│   │   ├── surface.py            #   `FsSurface` (Surface protocol implementation)
 │   │   ├── materialize.py        #   reflink → copy (hardlink for read-only paths only)
 │   │   ├── reflink.py            #   ctypes FICLONE (Linux) / clonefile (macOS)
 │   │   ├── scanner.py            #   change detection (stat fast path + hash)
 │   │   ├── diff.py               #   on-demand unified diffs
 │   │   └── apply.py              #   commit-time apply to live root
-│   ├── db/                       # P2 — database surface
-│   │   ├── adapter.py            #   `DbAdapter` Protocol (§6.2)
-│   │   ├── sqlite_adapter.py, sqlite_diff.py, codec.py
+│   ├── db/                       # P1 (pulled forward from P2) — database surface
+│   │   ├── adapter.py            #   `DbAdapter` Protocol (§6.2) + `SqliteAdapter`
+│   │   ├── sqlite_snapshot.py    #   logical snapshots + restore
+│   │   ├── sqlite_diff.py, sqlite_apply.py, authorizer.py, codec.py, sql.py
+│   │   ├── surface.py            #   `DbSurface` (Surface protocol implementation)
 │   │   └── postgres_adapter.py   #   P5 optional (extra: [postgres])
 │   ├── proc/                     # P2 — policy-gated subprocess runner
 │   │   ├── runner.py, env.py, argv.py
@@ -137,14 +150,22 @@ lifecycle talks to surfaces through the `Surface` Protocol in §6).
 - Algorithm: **SHA-256** (`hashlib`, available on every platform). Encoded as
   `"sha256:" + 64 lowercase hex`. Displayed short form: first 12 hex chars.
 - **Domain separation:** `H(tag, payload) = sha256(tag_utf8 || 0x00 || payload)`. Tags are
-  versioned: `fv.blob.v1`, `fv.tree.v1`, `fv.dbtable.v1`, `fv.dbmanifest.v1`, `fv.intent.v1`,
-  `fv.intentlog.v1`, `fv.deltaset.v1`, `fv.decision.v1`, `fv.state.v1`, `fv.node.v1`,
-  `fv.run.v1`, `fv.event.v1`.
+  versioned: `fv.blob.v1`, `fv.tree.v1`, `fv.dbtable.v1`, `fv.db.v1`, `fv.dbmanifest.v1`,
+  `fv.intent.v1`, `fv.intentlog.v1`, `fv.deltaset.v1`, `fv.decision.v1`, `fv.action.v1`,
+  `fv.state.v1`, `fv.node.v1`, `fv.run.v1`, `fv.event.v1`, `fv.policy.v1`.
+  (Phase 1 added `fv.db.v1` — one database's manifest, `fv.action.v1` — the `ActionDigest` id
+  referenced by `PolicyDecision.action`, and `fv.policy.v1` — the policy digest.)
 - **Canonical JSON** (for every hashed structured object):
   UTF-8, `sort_keys=True`, separators `(",", ":")`, `ensure_ascii=False`, NFC-normalized strings,
   **no floats** (floats are encoded `{"$f": "<repr>"}`; money is a decimal string),
   bytes encoded `{"$b": "<base64>"}` or by CAS reference `{"$blob": "sha256:..."}`,
   tuples/lists preserve order, `None` → `null`. Datetimes are never part of hashed bodies.
+  Non-string keys, keys that collide after NFC, and unknown types are rejected (`FV-INT-003`).
+- Composite inputs are hashed as canonical JSON arrays, never by string concatenation:
+  `StateDigest.root = H(fv.state.v1, canon([fs_root, db_root, http_root]))`,
+  `event_id = "evt_" + hex20(H(fv.event.v1, canon([run_id, seq])))`,
+  `ActionDigest.args_hash = H(fv.blob.v1, canon(args))`, secret fingerprints
+  `"fp:" + short(H(fv.blob.v1, value))`.
 - **Golden vectors** for every tag are committed under `tests/contract/` in Phase 1 and MUST NOT
   change without a tag version bump (`I-03`).
 
@@ -155,9 +176,11 @@ Node.id = H(fv.node.v1, canon(NodeBody))
   └─ state: StateDigest.root = H(fv.state.v1, fs_root ‖ db_root ‖ http_root)
        ├─ fs_root   = hash of root Tree      (git-like: Tree → {name: (kind, mode, hash)})
        │                └─ blobs = H(fv.blob.v1, file_bytes)
-       ├─ db_root   = H(fv.dbmanifest.v1, canon(sorted [(alias, db_digest)]))
-       │                └─ db_digest = H over sorted [(table, table_hash)];
-       │                   table_hash = H(fv.dbtable.v1, normalized_schema_sql ‖ row hashes ordered by PK)
+       ├─ db_root   = H(fv.dbmanifest.v1, canon(DbRoot{dbs: sorted [(alias, db_digest)]}))
+       │                └─ db_digest = H(fv.db.v1, canon(DbManifest{tables: sorted [(name, table_hash)],
+       │                                                        schema_objects: indexes/views/triggers}))
+       │                   table_hash = H(fv.dbtable.v1, canon(DbTable{name, sql, columns, pk,
+       │                                                         rows ordered by PK, codec-encoded}))
        └─ http_root = H(fv.intentlog.v1, canon(ordered [intent_id, ...]))
 ```
 
@@ -319,7 +342,12 @@ class SecretFinding(FrozenModel):
 ```
 
 Object writes: write to `objects/tmp/<random>`, fsync, `os.replace` into place; if the target
-exists, discard the temp (idempotent). Declared database files and `state_dir` are excluded from
+exists, discard the temp (idempotent). Objects are stored as **raw payload bytes** (no header); the
+reader always supplies the expected tag and the store re-hashes `H(tag, payload)` on every read
+(I-01), so a wrong-typed or corrupted object is an `IntegrityError`. Raw storage is what makes
+read-only hardlinks into workspaces possible (I-12). Object files are made read-only after write.
+Additional Phase 1 state: `meta/<node-hex>.json` (`NodeMeta` sidecars) and
+`branches/<name>/statcache.json` (stat fast-path cache, §6.1). Declared database files and `state_dir` are excluded from
 FS tracking (the DB surface owns DB files).
 
 ---
@@ -329,16 +357,23 @@ FS tracking (the DB surface owns DB files).
 Every surface implements:
 
 ```python
-class SurfaceAdapter(Protocol):
-    name: Literal["fs", "db", "http"]
-    def begin_step(self, branch: Branch, seq: int) -> StepScope: ...   # savepoint / tracker / queue cursor
-    def collect(self, scope: StepScope) -> SurfaceResult: ...          # deltas + new sub-root digest
-    def release(self, scope: StepScope) -> None: ...                   # make step durable in branch
-    def abort(self, scope: StepScope) -> None: ...                     # revert branch to step start
-    def materialize(self, branch: Branch, node: Node) -> None: ...     # fork / rollback target
-    def prepare_commit(self, plan: CommitPlan) -> PreparedSurface: ...
+class Surface(Protocol):                                      # core/surface.py
+    name: Literal["fs", "db"]                                  # "http" joins in Phase 3
+    def root_of(self, state: StateDigest) -> Hash: ...          # this surface's sub-root
+    def ingest_live(self) -> Hash: ...                          # baseline capture (read-only)
+    def materialize(self, branch: str, root: Hash) -> None: ... # fork / rollback target (incremental)
+    def discard(self, branch: str) -> None: ...
+    def begin_step(self, scope: StepScope) -> None: ...         # savepoint / tracker / queue cursor
+    def collect(self, scope: StepScope) -> SurfaceResult: ...   # deltas + new sub-root + events
+    def release(self, scope: StepScope) -> None: ...            # make step durable in branch
+    def abort(self, scope: StepScope) -> None: ...              # revert branch to step start
+    def recompute(self, branch: str) -> Hash: ...               # I-04: digest of the workspace
+    def verify_objects(self, root: Hash) -> None: ...           # I-01: re-hash reachable objects
+    def diff(self, a: Hash, b: Hash) -> DeltaSet: ...
+    def prepare_commit(self, commit_id: str, base: Hash, head: Hash) -> PreparedSurface: ...
     def finalize_commit(self, prepared: PreparedSurface) -> None: ...
     def abort_commit(self, prepared: PreparedSurface) -> None: ...
+    def recover(self, commit_id: str, base: Hash, head: Hash, *, redo: bool) -> None: ...
 ```
 
 ### 6.1 Filesystem
@@ -347,18 +382,24 @@ class SurfaceAdapter(Protocol):
   POSIX separators, NFC, relative to project root, no `.`/`..` segments after resolution, no
   drive letters/UNC/`\\?\`, no NTFS alternate data streams (`:`), no Windows reserved names
   (`CON`, `NUL`, `COM1`…), no trailing dot/space, length limits. Symlinks whose target resolves
-  outside the root are rejected (`builtin.path_escape`). Case-colliding paths (`A.txt` vs `a.txt`)
-  are rejected on case-insensitive volumes.
+  outside the root are rejected (`builtin.path_escape`); Windows directory junctions are rejected.
+  Case-colliding paths (`A.txt` vs `a.txt`) are rejected on **every** volume (`FV-FS-002`) so a
+  tree is always portable and decisions are identical across OSes. Pure string normalization lives
+  in `core/relpath.py` (so models can validate `RelPath` without importing a surface package);
+  filesystem-aware checks live in `fs/paths.py` / `core/fsutil.join_inside`.
 - **Baseline ingest:** walk root honoring `project.include/exclude`; each file → CAS blob; build
   Trees; record a stat cache `(size, mtime_ns, inode/file-id)` for fast change detection.
 - **Materialization ladder** (`workspace_strategy: auto`):
   1. **reflink** (true copy-on-write): Linux `FICLONE` ioctl (btrfs/xfs), macOS `clonefile` (APFS).
   2. **copy** (`shutil.copyfile`) — universal fallback, always correct.
-  3. **hardlink** — ONLY for paths under `filesystem.readonly`, linked to a CAS blob marked
-     read-only. **I-12: no writable workspace file may share an inode with a CAS object**
-     (in-place writes would corrupt the store).
+  3. **hardlink** — ONLY for paths under `filesystem.readonly` with mode 0644, linked to a CAS blob
+     marked read-only (falls back to copy if linking fails). **I-12: no writable workspace file may
+     share an inode with a CAS object** (in-place writes would corrupt the store).
+  An explicit `workspace_strategy: reflink` on a file system that cannot clone fails closed
+  (`FV-FS-007`) instead of silently copying.
 - **Change detection after a step:** stat fast path against the branch stat cache; hash only on
-  mismatch; produces `FileDelta[]`; enforce `deny_write`/`allow_write` *post hoc* (a write to a
+  mismatch. Cache entries are trusted only if their mtime is older than the cache stamp minus 2 s
+  (git's "racy" rule), so same-size rewrites within one timestamp tick are always re-hashed; produces `FileDelta[]`; enforce `deny_write`/`allow_write` *post hoc* (a write to a
   denied path ⇒ step denied ⇒ `abort`).
 - **Diffs:** `difflib.unified_diff` on demand from blobs; binary if NUL in first 8 KiB or not UTF-8.
 - **Commit apply:** write `path.fvtmp-<commit>` next to target, fsync, `os.replace` (atomic per
@@ -379,10 +420,24 @@ class DbAdapter(Protocol):
 ```
 
 **SQLite implementation:**
-- Branch DB = consistent copy via the `sqlite3` **backup API** into
-  `branches/<b>/workspace/<declared relative path>` so subprocesses find it where the app expects.
-- In-process tools get a connection with `set_authorizer` (deny tables/ops per policy, record
-  touched tables) and every step runs inside `SAVEPOINT fv_step_<seq>`; failure ⇒ `ROLLBACK TO`.
+- Snapshots are **logical**, not file bytes: per table the schema SQL, stored column order, key
+  columns, and all rows ordered by key (codec-encoded) form one `DbTable` object (decision §17.4:
+  full snapshot per changed checkpoint; unchanged tables dedupe by hash). Digests are therefore
+  identical across OSes and SQLite builds. Internal `sqlite_%` tables are excluded (AUTOINCREMENT
+  counters re-derive from row ids on restore). Tables keyed by rowid that also declare a column
+  named `rowid`/`_rowid_`/`oid` are rejected (`FV-DB-004`). Live databases are only ever opened
+  `mode=ro` before commit.
+- Branch DB = rebuilt from the logical snapshot into
+  `branches/<b>/workspace/<declared relative path>` (atomic replace) so subprocesses find it where
+  the app expects.
+- In-process tools get a connection with `set_authorizer` and every step runs inside
+  `SAVEPOINT fv_step_<seq>`; failure ⇒ `ROLLBACK TO` (if the savepoint was lost, the branch copy is
+  rebuilt from the parent snapshot). The authorizer denies: reads and writes of `deny_tables`,
+  writes to `readonly_tables`, DDL unless `allow_ddl`, `ATTACH`/`DETACH`, any user transaction
+  control (`BEGIN`/`COMMIT`/`SAVEPOINT` — including the implicit `COMMIT` of
+  `executescript`), and setting pragmas other than `foreign_keys`, `defer_foreign_keys`,
+  `case_sensitive_like`. The first denial is sticky: the step is denied even if the tool swallows
+  the `sqlite3.DatabaseError`.
 - Subprocess writers: detected by file change (size/mtime/hash); touched tables computed by digest.
 - Checkpoint: per touched table, compute `table_hash` (rows ordered by PK; `rowid` for rowid tables
   without an INTEGER PK); store a DB snapshot object only when the DB digest changed.
@@ -391,8 +446,13 @@ class DbAdapter(Protocol):
 - Value codec: INTEGER→int, TEXT→str, NULL→null, REAL→`{"$f": repr}`, BLOB→`{"$blob": hash}`.
 - DDL v1: create/drop of table/index/view/trigger derived from `sqlite_master` diff. Altered
   definitions of existing tables ⇒ commit denied `FV-DB-003` unless `commit_strategy: replace`.
-- Commit: `BEGIN IMMEDIATE` on live DB → drift check (touched tables' digest == baseline) →
-  `PRAGMA defer_foreign_keys=ON` → DDL, deletes, updates, inserts → held open until §8 finalize.
+- Commit: `BEGIN IMMEDIATE` on live DB → re-check the plan against the current policy → drift
+  check (touched tables' digest == baseline, and secondary schema unchanged; `full` compares the
+  whole manifest) → `PRAGMA defer_foreign_keys=ON` → drop live triggers (so applying row deltas
+  does not re-fire them) → DDL drops/creates → deletes, updates, inserts → indexes/views →
+  recreate triggers from the head → verify touched tables now equal the head (else
+  `IntegrityError`) → held open until §8 finalize. `commit_strategy: replace` is reserved; altered
+  table definitions are always `FV-DB-003` in v1.
 
 **Postgres (P5, optional):** branch = `CREATE DATABASE … TEMPLATE` or schema clone; same Protocol.
 
@@ -758,18 +818,24 @@ Base `ForkVaultError(code: str, message: str, context: dict)`; codes are stable 
 
 | Class | Code prefix | Examples |
 |---|---|---|
-| `ConfigError` | `FV-CFG` | unknown key, invalid regex, non-loopback proxy bind |
-| `PolicyDenied` | `FV-POL` | rule matched deny / default deny |
-| `PathEscapeError` | `FV-FS` | `..`, ADS, reserved name, symlink escape |
-| `SecretLeakBlocked` | `FV-SEC` | finding on egress, canary observed |
-| `BudgetExceeded` | `FV-BUD` | any cap |
-| `ApprovalRequired` / `ApprovalRejected` | `FV-APR` | non-interactive mode, timeout |
-| `DbError` | `FV-DB` | row limit, unsupported DDL, authorizer denial |
+| `ConfigError` | `FV-CFG` | 001 generic, 002 schema violation (unknown key, invalid regex, non-loopback bind), 003 unparseable YAML, 004 already initialized, 005 not initialized |
+| `PolicyDeniedError` | `FV-POL` | rule matched deny / default deny |
+| `PathEscapeError` (⊂ PolicyDenied) | `FV-FS` | 001 `..`/ADS/reserved/symlink escape, 002 case collision |
+| `FsError` | `FV-FS` | 005 generic, 006 symlink not creatable, 007 reflink unavailable, 008 replace failed |
+| `SecretLeakBlockedError` (⊂ PolicyDenied) | `FV-SEC` | finding on egress, canary observed |
+| `BudgetExceededError` (⊂ PolicyDenied) | `FV-BUD` | 001 any cap, 002 unknown model price |
+| `ApprovalRequiredError` / `ApprovalRejectedError` | `FV-APR` | non-interactive mode, timeout |
+| `DbError` | `FV-DB` | 000 generic, 003 altered table, 004 rowid column clash, 005 unknown alias |
+| `DbDeniedError` (⊂ PolicyDenied) | `FV-DB` | 001 row limit, 002 authorizer denial / table rules |
 | `EgressError` | `FV-HTTP` | replay miss, CONNECT denied, flush failure |
-| `DriftDetected` | `FV-COMMIT-001` | live world changed since baseline |
-| `CommitPartial` | `FV-COMMIT-002` | partial flush (carries flushed/pending ids) |
-| `IntegrityError` | `FV-INT` | hash mismatch → branch quarantined |
-| `ConcurrencyError` | `FV-BR` | lock held, CAS generation mismatch, branch exists |
+| `DriftDetectedError` | `FV-COMMIT-001` | live world changed since baseline |
+| `CommitPartialError` | `FV-COMMIT-002` | partial flush (carries flushed/pending ids) |
+| `CommitFailedError` | `FV-COMMIT-003` | illegal journal transition, foreign prepared handle |
+| `IntegrityError` | `FV-INT` | 001 hash mismatch → branch quarantined, 002 object missing, 003 canonicalization |
+| `ConcurrencyError` | `FV-BR` | 001 branch exists, 002 lock held, 003 CAS generation mismatch |
+| `BranchNotFoundError` / `InvalidTargetError` / `BranchStateError` | `FV-BR` | 004 / 005 bad ref or name / 006 status forbids the operation |
+
+Class names carry an `Error` suffix (ruff `N818`); the codes, not the class names, are stable API.
 
 Agent-facing errors are returned as structured tool results (`{"forkvault_error": code, reason}`),
 never as raw tracebacks.
@@ -786,10 +852,51 @@ WebSocket checks `Origin`. REST `/api/v1`: `GET runs`, `GET runs/{id}/events?aft
 
 ---
 
-## 17. Open decisions for review
+## 17. Decisions (locked in Phase 1)
 
-1. **License** (Apache-2.0 vs MIT) — not set in `pyproject.toml` yet.
-2. **Default `commands.default`** is `deny` (safe) — confirm vs. `allow` + denylist (ergonomic).
-3. **`drift_check: touched`** as default (allows unrelated live edits during a run) vs `full`.
-4. **DB snapshot storage** — full snapshot per changed checkpoint (simple, v1) vs page-level dedup.
-5. **TLS interception** shipped in Phase 3 behind the `[tls]` extra, or deferred.
+1. **License:** Apache-2.0 (`pyproject.toml` `license = "Apache-2.0"`).
+2. **Unmatched commands:** `commands.default: deny` (fail closed).
+3. **Drift check:** `commit.drift_check: touched` by default (only files/tables the plan touches
+   must equal the baseline; unrelated live edits are allowed). `full` remains available.
+4. **DB checkpoints:** full logical snapshot per changed checkpoint (unchanged tables dedupe by
+   hash); page-level dedup is future work.
+5. **HTTPS interception:** deferred post-v1. v1 ships the local HTTP staging proxy + base-URL
+   rewriting; `CONNECT` is host-gated only. `http.tls_intercept` accepts only `false` until then
+   (`true` is a `ConfigError`); the `[tls]` extra and ephemeral-CA design in §6.3 are future work.
+
+---
+
+## 18. Phase 1 implementation notes (normative where they refine earlier sections)
+
+- **Scope.** By request, the SQLite surface (§6.2) was delivered in Phase 1 together with the FS
+  surface, so checkpoints, rollback, fork, and commit already cover FS + DB. Not yet built:
+  `core/index.py` (I-11 holds trivially: there is no index), `agents/scripted.py` (tests drive
+  steps directly), `proc/`, `egress/`, `shield/` (Phases 2–3).
+- **Wiring.** `forkvault/runtime.py` builds `Services` + surfaces; `core` reaches surfaces only via
+  the `Surface` protocol. `ToolContext` lives in `core/context.py` (re-exported by
+  `adapters/tools.py`); `ctx.db(alias)` reaches the DB surface through a `DbConnectionProvider`
+  protocol.
+- **INTERCEPT in Phase 1.** `tool.call`/`db.execute` are allowed (enforcement is per surface
+  operation); `fs.write`/`fs.delete` use path policy; `proc.exec` uses command policy (no spawning
+  until Phase 2); `http.request`/`llm.call` are denied until their phases. `require_approval`
+  verdicts are denied (`FV-APR-001`) until the `ApprovalBroker` exists (fail closed).
+- **Tool errors.** An ordinary exception raised by a tool is captured (never hidden) into
+  `{"tool_error": <type>, "message": <str>}` returned to the caller; telemetry records only the
+  outcome. ForkVault errors and non-`Exception` signals propagate. Policy denials raised by `ctx`
+  or detected post hoc abort the step (no Node).
+- **Path policy matching.** Deny-type globs (`deny_write`, `deny_read`, `readonly`) match
+  case-insensitively on every OS; `allow_write` matches case-sensitively on every OS. Decisions are
+  thus identical across platforms (I-03) and a deny cannot be bypassed by case.
+- **Commit.** PREPARE order: FS (drift check, temps) then DB (open transaction); FINALIZE order: DB
+  `COMMIT` then FS replaces. Failures before FINALIZE raise the typed error (e.g.
+  `DriftDetectedError`), journal `ABORTED`, live world unchanged (= `COMMIT_FAILED`). Recovery:
+  `PREPARED` ⇒ abort; `FINALIZING` ⇒ idempotent redo (per path / per touched table: equal to head
+  ⇒ skip, equal to base ⇒ apply, else `DriftDetectedError`); `FLUSHING` ⇒ `PARTIAL`.
+- **Baselines.** A fork's baseline is the current live baseline (`refs/baseline`) when that node is
+  an ancestor of the fork point; otherwise the source branch's baseline (or the DAG root).
+- **Budget.** Costs are quantized to 1e-6 USD rounding **up** (`ROUND_CEILING`) so spend is never
+  under-counted.
+- **Policy loading.** Duplicate YAML keys are rejected; money values must be decimal strings.
+- **Integrity.** Any `IntegrityError` during a branch operation emits `integrity.violation`
+  (critical) and sets the branch `quarantined`; quarantined branches refuse steps, rollbacks, and
+  commits. Nothing is auto-repaired.

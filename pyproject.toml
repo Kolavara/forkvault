@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,6 +7,7 @@ name = "forkvault"
 version = "0.0.0"
 description = "Local-first transactional sandbox, time-travel DAG, and egress firewall for AI agents."
 requires-python = ">=3.12"
+license = "Apache-2.0"
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
     "Operating System :: OS Independent",
@@ -19,7 +20,7 @@ classifiers = [
 dependencies = [
     "pydantic>=2.10,<3",
     "pyyaml>=6.0.2",
-    "pathspec>=0.12",
+    "pathspec>=1.0",
     "httpx>=0.28",
     "aiohttp>=3.11",
     "fastapi>=0.115",
@@ -56,6 +57,9 @@ packages = ["src/forkvault"]
 line-length = 100
 target-version = "py312"
 src = ["src", "tests"]
+
+[tool.ruff.format]
+exclude = ["*.md"]  # docs keep hand-aligned code blocks; Python sources are still formatted
 
 [tool.ruff.lint]
 select = [
@@ -118,6 +122,7 @@ warn_required_dynamic_aliases = true
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
+pythonpath = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
@@ -130,6 +135,7 @@ markers = [
     "posix_only: skipped on Windows",
     "windows_only: skipped on non-Windows",
     "reflink: requires a copy-on-write filesystem",
+    "commits: the test intentionally mutates the live world via ATOMIC_COMMIT",
 ]
 
 # ---------------------------------------------------------------- coverage

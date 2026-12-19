@@ -1,0 +1,173 @@
+"""``forkvault`` CLI (Phase 1): init, status, log, diff, fork, rollback, commit, verify, recover."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from forkvault.core.errors import ForkVaultError
+from forkvault.core.hashing import short
+from forkvault.core.vault import Vault
+from forkvault.fs.diff import unified_diff
+from forkvault.runtime import init_vault, open_vault
+
+app = typer.Typer(no_args_is_help=True, add_completion=False, help="ForkVault sandbox CLI.")
+console = Console(highlight=False, soft_wrap=True)
+
+ProjectOpt = Annotated[Path, typer.Option("--project", "-C", help="Project directory.")]
+
+
+def _run(action: Callable[[], None]) -> None:
+    """Map ForkVault errors to a one-line message and exit code 1 (never a traceback)."""
+    try:
+        action()
+    except ForkVaultError as exc:
+        console.print(f"error {exc.code}: {exc.message}")
+        raise typer.Exit(code=1) from exc
+
+
+@app.command()
+def init(project: ProjectOpt = Path()) -> None:
+    """Ingest the live project as the baseline and create branch ``main``."""
+
+    def go() -> None:
+        vault = init_vault(project)
+        console.print(f"initialized baseline {short(vault.branch('main').head)} on branch main")
+
+    _run(go)
+
+
+@app.command()
+def status(project: ProjectOpt = Path()) -> None:
+    """List branches with their head, status, and generation."""
+
+    def go() -> None:
+        vault = open_vault(project)
+        table = Table("branch", "head", "seq", "status", "generation")
+        for branch in vault.branches():
+            seq = vault.node(branch.head).seq
+            table.add_row(
+                branch.name, short(branch.head), str(seq), branch.status, str(branch.generation)
+            )
+        console.print(table)
+
+    _run(go)
+
+
+@app.command()
+def log(branch: str = "main", project: ProjectOpt = Path()) -> None:
+    """Show the checkpoint chain of a branch, newest first."""
+
+    def go() -> None:
+        vault = open_vault(project)
+        for node_id, node in vault.log(branch):
+            if node.step is None:
+                console.print(f"{short(node_id)}  #0  root")
+                continue
+            action = node.step.action
+            line = f"{short(node_id)}  #{node.step.seq}  {node.step.outcome:<10} {action.kind}"
+            console.print(f"{line} {action.target}")
+
+    _run(go)
+
+
+def _print_diff(vault: Vault, a: str, b: str, *, patch: bool) -> None:
+    sets = vault.diff(a, b)
+    for delta in sets["fs"].fs:
+        console.print(f"fs  {delta.op:<6} {delta.path}")
+        if patch:
+            console.print(unified_diff(vault.services.store, delta), end="")
+    for row in sets["db"].db:
+        target = row.ddl.name if row.ddl is not None else row.pk
+        console.print(f"db  {row.op:<6} {row.db}.{row.table} {target}")
+
+
+@app.command()
+def diff(
+    a: str,
+    b: str,
+    patch: Annotated[bool, typer.Option("--patch", "-p")] = False,
+    project: ProjectOpt = Path(),
+) -> None:
+    """Diff two nodes or branches (FS paths and DB rows)."""
+    _run(lambda: _print_diff(open_vault(project), a, b, patch=patch))
+
+
+@app.command()
+def fork(
+    new: str,
+    source: Annotated[str, typer.Option("--from")] = "main",
+    project: ProjectOpt = Path(),
+) -> None:
+    """Create a new branch from a branch head or node id."""
+
+    def go() -> None:
+        branch = open_vault(project).fork(new, source)
+        console.print(f"forked {branch.name} at {short(branch.head)}")
+
+    _run(go)
+
+
+@app.command()
+def rollback(branch: str, target: str, project: ProjectOpt = Path()) -> None:
+    """Move a branch head back to an ancestor node (live world untouched)."""
+
+    def go() -> None:
+        updated = open_vault(project).rollback(branch, target)
+        console.print(f"{updated.name} now at {short(updated.head)}")
+
+    _run(go)
+
+
+@app.command()
+def commit(
+    branch: str,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Approve the commit.")] = False,
+    project: ProjectOpt = Path(),
+) -> None:
+    """Apply a branch to the live world (drift-checked, journaled, atomic per surface)."""
+
+    def go() -> None:
+        approved = yes or typer.confirm(f"Commit branch {branch} to the live project?")
+        result = open_vault(project).commit(branch, approved=approved)
+        counts = ", ".join(f"{k}={len(v)}" for k, v in result.touched.items())
+        console.print(f"{result.outcome} {result.commit_id} ({counts})")
+
+    _run(go)
+
+
+@app.command()
+def verify(branch: str = "main", project: ProjectOpt = Path()) -> None:
+    """Re-hash reachable objects and check the workspace matches the head (I-01, I-04)."""
+
+    def go() -> None:
+        report = open_vault(project).verify(branch)
+        verdict = "ok" if report.ok else "MISMATCH"
+        console.print(f"{verdict}: {report.nodes_checked} nodes checked on {branch}")
+        if not report.ok:
+            raise typer.Exit(code=2)
+
+    _run(go)
+
+
+@app.command()
+def recover(project: ProjectOpt = Path()) -> None:
+    """Resolve commits interrupted by a crash, using the journal."""
+
+    def go() -> None:
+        actions = open_vault(project).recover()
+        for action in actions:
+            console.print(f"{action.commit_id}: {action.previous_state} -> {action.outcome}")
+        if not actions:
+            console.print("nothing to recover")
+
+    _run(go)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    app()
