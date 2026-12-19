@@ -25,6 +25,7 @@ import type { GraphModel, GraphNode, Tone } from "../../lib/graph";
 
 export const SCALE = 1 / 48; // layout px -> world units
 export const BLOCK = { w: 2.6, h: 0.5, d: 1.15 } as const;
+export const ROOT_SCALE = 0.7; // the root block is narrower than a checkpoint
 export const LABEL_H = 0.019; // head tag height as a fraction of the view (sizeAttenuation off)
 export const LANE_LIFT = 0.55; // forks float above main, one level per lane
 
@@ -146,7 +147,7 @@ export function buildContent(graph: GraphModel): Content {
   const curves: Content["curves"] = new Map();
 
   const blockGeo = track(new RoundedBoxGeometry(BLOCK.w, BLOCK.h, BLOCK.d, 3, 0.07));
-  const rootGeo = track(new RoundedBoxGeometry(BLOCK.w * 0.7, BLOCK.h * 0.8, BLOCK.d * 0.8, 3, 0.07));
+  const rootGeo = track(new RoundedBoxGeometry(BLOCK.w * ROOT_SCALE, BLOCK.h * 0.8, BLOCK.d * 0.8, 3, 0.07));
   const edgeGeo = track(boxEdges(BLOCK.w * 1.004, BLOCK.h * 1.004, BLOCK.d * 1.004));
   const rootEdgeGeo = track(boxEdges(BLOCK.w * 0.704, BLOCK.h * 0.804, BLOCK.d * 0.804));
   const cageGeo = track(boxEdges(BLOCK.w * 1.28, BLOCK.h * 2.2, BLOCK.d * 1.5));
@@ -239,8 +240,10 @@ export function buildContent(graph: GraphModel): Content {
     const a = positions.get(e.source);
     const b = positions.get(e.target);
     if (!a || !b) continue;
-    const start = new Vector3(a.x + BLOCK.w / 2, a.y - BLOCK.h * 0.25, a.z);
-    const end = new Vector3(b.x - BLOCK.w / 2, b.y - BLOCK.h * 0.25, b.z);
+    // Edges meet each block's real face: the root is narrower, so a fixed half-width left a gap.
+    const halfWidth = (id: string) => (graph.byId.get(id)?.summary?.kind === "root" ? BLOCK.w * ROOT_SCALE : BLOCK.w) / 2;
+    const start = new Vector3(a.x + halfWidth(e.source), a.y - BLOCK.h * 0.25, a.z);
+    const end = new Vector3(b.x - halfWidth(e.target), b.y - BLOCK.h * 0.25, b.z);
     const mid = (end.x - start.x) / 2;
     const curve = new CubicBezierCurve3(start, new Vector3(start.x + mid, start.y, start.z), new Vector3(end.x - mid, end.y, end.z), end);
     const color = EDGE_HEX[e.tone];
