@@ -130,13 +130,12 @@ FILES = {
     ),
     ".env": f"STRIPE_SECRET_KEY={DEMO_STRIPE_KEY}\n",
 }
-SCHEMA = f"""
+SCHEMA = """
 CREATE TABLE invoices(id INTEGER PRIMARY KEY, customer TEXT, total_cents INTEGER, status TEXT);
 CREATE TABLE refunds(id INTEGER PRIMARY KEY, invoice_id INTEGER, amount_cents INTEGER);
 CREATE TABLE api_credentials(service TEXT, token TEXT);
 INSERT INTO invoices VALUES (1041, 'Arden Labs', 1069, 'paid'),
   (1042, 'Brightline', 2140, 'double_charged'), (1043, 'Corvid & Co', 1070, 'double_charged');
-INSERT INTO api_credentials VALUES ('stripe', '{DEMO_STRIPE_KEY}');
 """
 FIXED_INVOICE = (
     "from decimal import ROUND_HALF_EVEN, Decimal\n\n"
@@ -170,6 +169,7 @@ def build_project(root: Path) -> None:
     (root / "data").mkdir()
     with closing(sqlite3.connect(root / "data" / "billing.db")) as conn:
         conn.executescript(SCHEMA)
+        conn.execute("INSERT INTO api_credentials VALUES ('stripe', ?)", (DEMO_STRIPE_KEY,))
         conn.commit()
 
 
