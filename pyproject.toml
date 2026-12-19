@@ -1,0 +1,148 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "forkvault"
+version = "0.0.0"
+description = "Local-first transactional sandbox, time-travel DAG, and egress firewall for AI agents."
+requires-python = ">=3.12"
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
+dependencies = [
+    "pydantic>=2.10,<3",
+    "pyyaml>=6.0.2",
+    "pathspec>=0.12",
+    "httpx>=0.28",
+    "aiohttp>=3.11",
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "typer>=0.15",
+    "rich>=13.9",
+]
+
+[project.optional-dependencies]
+tls = ["cryptography>=43"]            # Phase 3: optional ephemeral CA for TLS interception
+anthropic = ["anthropic>=2.20,<3"]    # Phase 5: live Claude agent adapter
+mcp = ["mcp>=2,<3"]                   # Phase 5: optional thin MCP wrapper
+postgres = ["psycopg[binary]>=3.2"]   # Phase 5: optional Postgres adapter
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=6.0",
+    "pytest-socket>=0.7",
+    "pytest-timeout>=2.3",
+    "hypothesis>=6.112",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "types-PyYAML>=6.0",
+]
+
+[project.scripts]
+forkvault = "forkvault.cli.main:app"  # implemented in Phase 1
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/forkvault"]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "N", "UP", "B", "A", "C4", "C90", "SIM", "RET", "ARG", "PTH",
+    "S", "BLE", "TRY", "DTZ", "ASYNC", "PL", "PT", "TID", "T20", "ERA", "RUF",
+]
+ignore = [
+    "TRY003",   # messages carry structured context; codes live on the exception class
+    "PLR2004",  # magic values are fine in policy defaults
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-args = 6
+max-branches = 12
+max-statements = 50
+max-returns = 6
+
+# Invariants I-03 (determinism) and I-09 (single egress / mutation path), enforced statically.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"uuid.uuid1".msg = "Use forkvault.core.ids.IdProvider (deterministic in tests)."
+"uuid.uuid4".msg = "Use forkvault.core.ids.IdProvider (deterministic in tests)."
+"random".msg = "Use the seeded RNG from forkvault.core.ids."
+"secrets".msg = "Use forkvault.core.ids (the stdlib 'secrets' name also collides with the shield domain)."
+"time.time".msg = "Use forkvault.core.clock.Clock."
+"datetime.datetime.now".msg = "Use forkvault.core.clock.Clock."
+"datetime.datetime.utcnow".msg = "Use forkvault.core.clock.Clock."
+"os.system".msg = "All processes go through forkvault.proc.runner (policy-gated)."
+"subprocess".msg = "All processes go through forkvault.proc.runner (policy-gated)."
+"httpx".msg = "All HTTP goes through forkvault.egress (EgressGate)."
+"aiohttp".msg = "All HTTP goes through forkvault.egress (EgressGate)."
+"requests".msg = "All HTTP goes through forkvault.egress (EgressGate)."
+"urllib.request".msg = "All HTTP goes through forkvault.egress (EgressGate)."
+
+[tool.ruff.lint.per-file-ignores]
+"src/forkvault/core/ids.py" = ["TID251"]
+"src/forkvault/core/clock.py" = ["TID251"]
+"src/forkvault/proc/**" = ["TID251", "S603"]
+"src/forkvault/egress/**" = ["TID251"]
+"src/forkvault/adapters/tools.py" = ["TID251"]   # exposes the gated httpx client type
+"tests/**" = ["S101", "S105", "S106", "ARG", "PLR0913", "TID251", "T20"]
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src/forkvault"]
+plugins = ["pydantic.mypy"]
+warn_unreachable = true
+enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+timeout = 120
+xfail_strict = true
+filterwarnings = ["error"]
+markers = [
+    "live: calls real external APIs (Phase 5 only); requires FORKVAULT_LIVE=1",
+    "slow: takes more than ~2s",
+    "posix_only: skipped on Windows",
+    "windows_only: skipped on non-Windows",
+    "reflink: requires a copy-on-write filesystem",
+]
+
+# ---------------------------------------------------------------- coverage
+[tool.coverage.run]
+branch = true
+source = ["forkvault"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "@overload",
+    "class .*\\(Protocol\\):",
+]

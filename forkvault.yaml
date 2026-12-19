@@ -1,0 +1,150 @@
+# ForkVault policy — sample. Schema: ARCHITECTURE.md §9 (unknown keys are rejected).
+# Precedence on every surface: deny > require_approval > allow/stage > default.
+version: 1
+
+project:
+  root: "."
+  state_dir: ".forkvault"
+  include: ["**"]
+  exclude:
+    - ".git/**"
+    - ".forkvault/**"
+    - ".venv/**"
+    - "**/__pycache__/**"
+    - "node_modules/**"
+    - "cockpit/dist/**"
+
+filesystem:
+  workspace_strategy: auto            # auto | reflink | copy
+  allow_write: ["src/**", "tests/**", "docs/**", "examples/**", "data/**", "*.md"]
+  deny_write:
+    - ".git/**"
+    - ".github/workflows/**"
+    - "forkvault.yaml"
+    - ".env"
+    - ".env.*"
+  deny_read: [".env", ".env.*", "**/*.pem", "**/id_rsa*", "**/id_ed25519*"]
+  readonly: ["vendor/**"]
+  max_file_bytes: 10485760            # 10 MiB
+
+commands:
+  default: deny
+  allow_shell: false
+  timeout_seconds: 300
+  allow:
+    - {pattern: '^python( -m)? (pytest|ruff|mypy)\b', reason: "test & lint tooling"}
+    - {pattern: '^(pytest|ruff|mypy)\b', reason: "test & lint tooling"}
+    - {pattern: '^git (status|diff|log|show)\b', reason: "read-only git"}
+    - {pattern: '^npm (test|run (build|lint|test|typecheck))\b', reason: "cockpit tooling"}
+  deny:
+    - {pattern: '\brm\s+-[a-z]*r[a-z]*\s+(/|~|\.\.)', reason: "recursive delete outside workspace"}
+    - {pattern: '\b(curl|wget|nc|ncat|ssh|scp|sftp|ftp|telnet)\b', reason: "raw network tools bypass the egress gate"}
+    - {pattern: '(?i)\b(invoke-webrequest|iwr|invoke-restmethod|irm|bitsadmin|certutil)\b', reason: "Windows network tools"}
+    - {pattern: '\bgit\s+push\b', reason: "publishing is a commit-time human action"}
+    - {pattern: '\b(sudo|su|doas|runas)\b', reason: "privilege escalation"}
+    - {pattern: '\b(mkfs|diskpart|format\s+[a-z]:)', reason: "disk destruction"}
+    - {pattern: '\bdd\s+if=', reason: "raw device writes"}
+  require_approval:
+    - {pattern: '^git (commit|checkout|reset|rebase|merge)\b', reason: "history mutation"}
+    - {pattern: '^(pip|uv|npm|pnpm|yarn) (install|add|remove|uninstall)\b', reason: "dependency changes"}
+  env:
+    passthrough: [PATH, PATHEXT, SYSTEMROOT, COMSPEC, TEMP, TMP, HOME, USERPROFILE, LANG, LC_ALL, TERM]
+    scrub_secrets: true
+
+databases:
+  - alias: app
+    adapter: sqlite
+    path: "data/app.db"
+    allow_ddl: false
+    deny_tables: ["api_credentials"]
+    readonly_tables: ["audit_log"]
+    max_rows_changed_per_step: 10000
+    commit_strategy: rows             # rows | replace
+
+http:
+  proxy: {bind: "127.0.0.1", port: 0}
+  tls_intercept: false
+  default: deny
+  allow_hosts: ["api.github.com", "pypi.org", "files.pythonhosted.org", "api.stripe.com"]
+  deny_hosts: ["*.ngrok.io", "*.ngrok-free.app", "pastebin.com", "transfer.sh", "webhook.site", "*.requestbin.net"]
+  opaque_tunnel_hosts: ["pypi.org", "files.pythonhosted.org"]
+  read_mode: passthrough              # passthrough | record | replay | deny
+  mutating:
+    methods: [POST, PUT, PATCH, DELETE]
+    mode: stage                       # stage | deny
+    default_status: 202
+    synthetic_responses:
+      - match: {host: "api.stripe.com", method: POST, path: "/v1/charges"}
+        status: 200
+        headers: {content-type: "application/json"}
+        body: {id: "ch_forkvault_staged", object: "charge", status: "pending"}
+      - match: {host: "api.github.com", method: POST, path: "/repos/*/*/issues"}
+        status: 201
+        headers: {content-type: "application/json"}
+        body: {number: 0, state: "open", forkvault_staged: true}
+  flush:
+    stop_on_error: true
+    idempotency_header: Idempotency-Key
+    timeout_seconds: 30
+
+secrets:
+  scan: {env: true, argv: true, tool_args: true, http: true, file_writes: warn}
+  sources: [".env", ".env.*"]
+  env_name_patterns:
+    - '(?i)(api[_-]?key|token|secret|passw(or)?d|credential|private[_-]?key|session)'
+  rules:
+    - {id: anthropic_api_key, pattern: 'sk-ant-[A-Za-z0-9_-]{20,}', severity: high}
+    - {id: aws_access_key_id, pattern: '\b(AKIA|ASIA)[0-9A-Z]{16}\b', severity: high}
+    - {id: github_token, pattern: '\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b', severity: high}
+    - {id: slack_token, pattern: '\bxox[abprs]-[A-Za-z0-9-]{10,}', severity: high}
+    - {id: stripe_secret_key, pattern: '\b[rs]k_live_[A-Za-z0-9]{16,}', severity: high}
+    - {id: google_api_key, pattern: '\bAIza[0-9A-Za-z_-]{35}\b', severity: high}
+    - {id: private_key_pem, pattern: '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----', severity: high}
+    - {id: jwt, pattern: '\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}', severity: medium}
+    - {id: bearer_token, pattern: '(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}', severity: medium}
+  entropy: {enabled: true, min_length: 24, threshold: 4.0}
+  allowlist: ['fvcanary_[0-9a-f]{12}', 'sk-ant-TEST-FIXTURE-[A-Z]+']
+  on_detect: block                    # block | redact | warn
+  bindings:
+    - name: GITHUB_TOKEN
+      hosts: ["api.github.com"]
+      inject: {header: Authorization, format: "Bearer {value}"}
+    - name: STRIPE_API_KEY
+      hosts: ["api.stripe.com"]
+      inject: {header: Authorization, format: "Bearer {value}"}
+
+approvals:
+  mode: interactive                   # interactive | auto_deny | auto_approve (requires FORKVAULT_TEST=1)
+  timeout_seconds: 600
+  required_for:
+    - {surface: http, methods: [DELETE]}
+    - {surface: db, ops: [ddl]}
+    - {surface: proc, pattern: '^git commit\b'}
+
+budget:
+  max_steps: 200
+  max_usd: "5.00"
+  max_input_tokens: 2000000
+  max_output_tokens: 200000
+  max_http_intents: 50
+  max_wall_seconds: 3600
+  on_exceed: halt
+  # USD per million tokens (cached 2026-11; re-verify before Phase 5). Unknown model => llm.call denied.
+  pricing_usd_per_mtok:
+    claude-opus-5-5:   {input: "4.00", output: "20.00", cache_read: "0.20"}
+    claude-sonnet-5-5: {input: "2.00", output: "10.00", cache_read: "0.10"}
+    claude-haiku-5-5:
+      input: "0.10"
+      output: "0.50"
+      long_context_threshold_tokens: 100000
+      long_input: "0.50"
+      long_output: "2.50"
+
+commit:
+  require_approval: true
+  drift_check: touched                # touched | full
+  db_lock_during_flush: true
+
+telemetry:
+  jsonl: true
+  level: info

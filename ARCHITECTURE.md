@@ -1,0 +1,795 @@
+# ForkVault — Architecture Specification (v0.1, Phase 0)
+
+> Local-first, cross-platform **Transactional Sandbox**, **Time-Travel DAG**, and **Egress Firewall**
+> for AI agents. One transactional boundary over three mutation surfaces: **Filesystem**,
+> **Database** (SQLite; adapter interface for Postgres), and **Outbound HTTP**.
+
+This document is normative. Words **MUST / MUST NOT / SHOULD / MAY** follow RFC 2119.
+Invariants are numbered (`I-xx`) and are referenced by tests and by `CLAUDE.md`.
+
+---
+
+## 0. Scope, guarantees, and threat model
+
+### 0.1 Goals
+1. No real side effect on any declared surface before an explicit `ATOMIC_COMMIT`.
+2. Every agent step produces an immutable, content-addressed checkpoint; any checkpoint can be
+   diffed, rolled back to, or forked into a parallel branch.
+3. Secrets present in the environment or repository cannot leave the machine through any
+   intercepted channel, and the agent never needs to hold a real credential value.
+4. A hard, pre-checked cost/step ceiling per run.
+5. Protocol-agnostic: plain Python tool functions, subprocess/CLI, HTTP clients; MCP is an optional
+   thin wrapper and core code never imports MCP.
+
+### 0.2 Non-goals (v1)
+- ForkVault is **not** an OS sandbox, VM, or container. It does not stop a hostile native binary
+  from writing to an absolute path outside the branch workspace or opening a raw socket.
+- ForkVault is **not** a distributed transaction coordinator. Remote HTTP effects cannot be rolled
+  back once flushed (see §8 — Last-Resource commit).
+- No branch **merge** in v1 (the `Node.parents` field is a tuple to reserve it).
+
+### 0.3 Trust boundary table
+
+| Surface | Guarantee | Mechanism | Residual risk (documented, tested as "known bypass") |
+|---|---|---|---|
+| Files under project root | **Strong**: live tree untouched until commit | Agent works only in a materialized branch workspace; real root path is never handed to the agent | A subprocess using an absolute path to the real root. Mitigated (not contained) by command policy + argv path scanning. Full containment needs an OS sandbox hook (`sandbox:` reserved key). |
+| Declared SQLite DBs | **Strong** | Branch-private DB copy + per-step SAVEPOINT | Undeclared DB files are treated as ordinary files (FS surface). |
+| HTTP via ForkVault transport / proxy | **Strong** for in-process `httpx` and proxy-respecting clients | `EgressGate` (single decision point) behind an `httpx` transport and a loopback `aiohttp` proxy | Clients that ignore `HTTP(S)_PROXY` or use raw sockets are not intercepted. Recommend OS/container egress rules in addition. |
+| HTTPS through proxy | Host-level only, unless `tls_intercept: true` | `CONNECT` gating; optional per-run ephemeral CA injected into the subprocess env only | Pinned-certificate clients fail closed when interception is on. |
+| Secrets | Real values never enter the agent's env when scrubbed; known values blocked on egress | Canary substitution + literal + pattern scanning (§10) | Agent may *read* a secret from a file in the workspace; it still cannot send it through an intercepted channel. |
+
+---
+
+## 1. Repository layout
+
+```
+forkvault/
+├── pyproject.toml                # build (hatchling), deps, ruff/mypy/pytest/coverage config
+├── forkvault.yaml                # sample policy (schema in §9)
+├── ARCHITECTURE.md               # this file (normative)
+├── CLAUDE.md                     # commands, invariants, phase gates
+├── .gitignore
+├── src/forkvault/
+│   ├── __init__.py               # public facade re-exports (Phase 1: Vault, ToolContext)
+│   ├── py.typed
+│   ├── core/                     # P1 — DAG, CAS, hashing, lifecycle, commit coordinator
+│   │   ├── hashing.py            #   canonical JSON + domain-separated SHA-256 (§3)
+│   │   ├── models/               #   pydantic v2 frozen models (§4), one module per concept
+│   │   ├── cas.py                #   content-addressed object store (§5)
+│   │   ├── refs.py               #   branch refs, compare-and-swap head updates, file locks
+│   │   ├── dag.py                #   ancestry, LCA, traversal
+│   │   ├── index.py              #   rebuildable SQLite index over objects (query only)
+│   │   ├── lifecycle.py          #   step state machine (§7)
+│   │   ├── commit.py             #   commit coordinator + journal + recovery (§8)
+│   │   ├── vault.py              #   `Vault` facade (open/run/fork/rollback/commit)
+│   │   ├── ids.py, clock.py      #   injected IdProvider / Clock (only place randomness/time live)
+│   │   └── errors.py             #   error hierarchy + stable codes (§15)
+│   ├── policy/                   # P1 — forkvault.yaml schema, loader, evaluation engine
+│   │   ├── schema.py, loader.py, engine.py, matchers.py
+│   ├── fs/                       # P1 — workspace staging
+│   │   ├── paths.py              #   normalization + escape rejection (§6.1)
+│   │   ├── snapshot.py           #   tree ingest into CAS
+│   │   ├── materialize.py        #   reflink → copy (hardlink for read-only paths only)
+│   │   ├── reflink.py            #   ctypes FICLONE (Linux) / clonefile (macOS)
+│   │   ├── scanner.py            #   change detection (stat fast path + hash)
+│   │   ├── diff.py               #   on-demand unified diffs
+│   │   └── apply.py              #   commit-time apply to live root
+│   ├── db/                       # P2 — database surface
+│   │   ├── adapter.py            #   `DbAdapter` Protocol (§6.2)
+│   │   ├── sqlite_adapter.py, sqlite_diff.py, codec.py
+│   │   └── postgres_adapter.py   #   P5 optional (extra: [postgres])
+│   ├── proc/                     # P2 — policy-gated subprocess runner
+│   │   ├── runner.py, env.py, argv.py
+│   ├── egress/                   # P3 — outbound HTTP firewall + staging
+│   │   ├── gate.py               #   EgressGate: the ONLY egress decision point
+│   │   ├── transport.py          #   httpx AsyncBaseTransport → gate
+│   │   ├── proxy.py              #   aiohttp loopback proxy (HTTP + CONNECT) → gate
+│   │   ├── tls.py                #   optional ephemeral CA (extra: [tls])
+│   │   ├── intents.py, synthetic.py, cassette.py, flush.py
+│   ├── shield/                   # P2/P3 — secret shield + budget gate
+│   │   ├── patterns.py, scanner.py, canary.py, budget.py
+│   ├── telemetry/                # P1 — event models (JSON contract), bus, JSONL sink
+│   │   ├── events.py, bus.py, sink_jsonl.py, schema_export.py (P4)
+│   ├── adapters/                 # integration surfaces (protocol-agnostic)
+│   │   ├── tools.py              #   P1 @vault.tool decorator + ToolContext
+│   │   └── mcp_server.py         #   P5 optional thin MCP wrapper (extra: [mcp])
+│   ├── agents/
+│   │   ├── scripted.py           #   P1–P4 deterministic scripted agent (tests, demos)
+│   │   └── anthropic_agent.py    #   P5 live Claude agent loop (extra: [anthropic])
+│   ├── server/                   # P4 — FastAPI REST + WebSocket for the Cockpit
+│   │   ├── app.py, routes.py, ws.py, auth.py
+│   └── cli/                      # P1 — typer + rich
+│       └── main.py               #   forkvault init|status|log|diff|fork|rollback|commit|run|recover|serve
+├── tests/
+│   ├── unit/                     # pure, fast, no I/O beyond tmp_path
+│   ├── integration/              # multi-surface scenarios with scripted agents, loopback mocks
+│   ├── contract/                 # telemetry JSON Schema + golden hash vectors
+│   └── live/                     # P5 only; marker `live`; opt-in
+├── cockpit/                      # P4 — React + TypeScript + Vite
+│   └── src/{api,components,views}/   # api/ types generated from exported JSON Schema
+└── examples/                     # P1+ runnable offline demos
+```
+
+Rules: one concept per module; modules ≤ 400 lines; `core/` MUST NOT import `egress/`, `db/`,
+`proc/`, `server/`, `agents/` (dependency direction: surfaces → core, never core → surface; the
+lifecycle talks to surfaces through the `Surface` Protocol in §6).
+
+---
+
+## 2. Glossary
+
+| Term | Meaning |
+|---|---|
+| **Live world** | The real project directory, real databases, and real remote endpoints. |
+| **Baseline** | Root `Node` capturing the live world at `forkvault init` / last commit. |
+| **Run** | One agent execution session (`run_id`), bound to one policy digest and one budget. |
+| **Branch** | Mutable named pointer to a head `Node` + a private materialized sandbox. |
+| **Node** | Immutable, content-addressed checkpoint (one per successful step). |
+| **Step** | One intercepted agent action executed through the lifecycle (§7). |
+| **Surface** | FS, DB, or HTTP — each implements the `Surface` Protocol. |
+| **Intent** | A staged mutating HTTP request (`HttpIntent`) awaiting commit. |
+| **Commit** | Converging the live world from Baseline to a branch head and flushing intents (§8). |
+
+---
+
+## 3. Content addressing (hash specification)
+
+- Algorithm: **SHA-256** (`hashlib`, available on every platform). Encoded as
+  `"sha256:" + 64 lowercase hex`. Displayed short form: first 12 hex chars.
+- **Domain separation:** `H(tag, payload) = sha256(tag_utf8 || 0x00 || payload)`. Tags are
+  versioned: `fv.blob.v1`, `fv.tree.v1`, `fv.dbtable.v1`, `fv.dbmanifest.v1`, `fv.intent.v1`,
+  `fv.intentlog.v1`, `fv.deltaset.v1`, `fv.decision.v1`, `fv.state.v1`, `fv.node.v1`,
+  `fv.run.v1`, `fv.event.v1`.
+- **Canonical JSON** (for every hashed structured object):
+  UTF-8, `sort_keys=True`, separators `(",", ":")`, `ensure_ascii=False`, NFC-normalized strings,
+  **no floats** (floats are encoded `{"$f": "<repr>"}`; money is a decimal string),
+  bytes encoded `{"$b": "<base64>"}` or by CAS reference `{"$blob": "sha256:..."}`,
+  tuples/lists preserve order, `None` → `null`. Datetimes are never part of hashed bodies.
+- **Golden vectors** for every tag are committed under `tests/contract/` in Phase 1 and MUST NOT
+  change without a tag version bump (`I-03`).
+
+### 3.1 Merkle structure
+
+```
+Node.id = H(fv.node.v1, canon(NodeBody))
+  └─ state: StateDigest.root = H(fv.state.v1, fs_root ‖ db_root ‖ http_root)
+       ├─ fs_root   = hash of root Tree      (git-like: Tree → {name: (kind, mode, hash)})
+       │                └─ blobs = H(fv.blob.v1, file_bytes)
+       ├─ db_root   = H(fv.dbmanifest.v1, canon(sorted [(alias, db_digest)]))
+       │                └─ db_digest = H over sorted [(table, table_hash)];
+       │                   table_hash = H(fv.dbtable.v1, normalized_schema_sql ‖ row hashes ordered by PK)
+       └─ http_root = H(fv.intentlog.v1, canon(ordered [intent_id, ...]))
+```
+
+Per-directory trees give structural sharing (unchanged subtrees dedupe) and O(changed) diffs.
+An empty surface has a fixed, well-known digest (hash of the empty tree / manifest / log).
+
+---
+
+## 4. Data structures and invariants (pydantic v2)
+
+All hashed models are `frozen=True, extra="forbid", strict=True`. Mutable lifecycle data lives in
+**sidecar** records that are never part of a hash.
+
+```python
+Hash        = Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")]
+RelPath     = Annotated[str, AfterValidator(normalize_rel_path)]   # §6.1
+BranchName  = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._-]{0,62}$")]
+Surface     = Literal["fs", "db", "proc", "http", "secret", "budget", "commit", "llm"]
+
+class StateDigest(FrozenModel):
+    fs_root: Hash
+    db_root: Hash
+    http_root: Hash
+    root: Hash                    # == H(fv.state.v1, fs_root ‖ db_root ‖ http_root)  [validated]
+
+class ActionDigest(FrozenModel):
+    kind: Literal["tool.call", "proc.exec", "fs.write", "fs.delete", "db.execute",
+                  "http.request", "llm.call"]
+    target: str                   # path | normalized argv | redacted URL | table | model id
+    args_hash: Hash               # canonical args with secrets replaced by fingerprints
+
+class Usage(FrozenModel):
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    usd: str = "0"                # Decimal as string
+
+class StepRecord(FrozenModel):
+    seq: int                      # >= 1; strictly parent.seq + 1
+    action: ActionDigest
+    decisions: tuple[Hash, ...]   # PolicyDecision object ids, evaluation order
+    fs_deltas: Hash               # DeltaSet object (FileDelta[])
+    db_deltas: Hash               # DeltaSet object (DbDelta[])
+    intents_added: tuple[Hash, ...]
+    outcome: Literal["ok", "tool_error"]   # denied/failed steps never create Nodes
+    usage: Usage
+
+class Node(FrozenModel):
+    v: Literal[1] = 1
+    kind: Literal["root", "step"]          # "merge" reserved
+    parents: tuple[Hash, ...]              # root: (); step: (parent,)
+    state: StateDigest
+    step: StepRecord | None                # None iff kind == "root"
+    # id is computed: H(fv.node.v1, canon(self without id)), never supplied
+
+class NodeMeta(MutableModel):              # sidecar, NOT hashed
+    node_id: Hash; run_id: str; created_at: datetime; branch_at_creation: BranchName
+    labels: list[str]; approvals: list[Hash]
+
+class Branch(MutableModel):                # stored in refs/, updated by CAS on `generation`
+    name: BranchName
+    head: Hash
+    fork_point: Hash                       # node this branch was created from
+    baseline: Hash                         # root node of the live world it descends from
+    generation: int                        # monotonically increasing; CAS guard
+    status: Literal["active", "awaiting_approval", "halted", "committed",
+                    "abandoned", "quarantined"]
+    run_id: str | None
+
+class FileDelta(FrozenModel):
+    path: RelPath
+    op: Literal["add", "modify", "delete", "mode"]   # rename = delete + add (display-only pairing)
+    kind: Literal["file", "symlink"]
+    before: Hash | None
+    after: Hash | None
+    before_mode: Literal[0o644, 0o755] | None        # only the exec bit is portable
+    after_mode: Literal[0o644, 0o755] | None
+    size_after: int | None
+    binary: bool
+    # unified diff text is NEVER stored; rendered on demand from blobs
+
+class DbDelta(FrozenModel):
+    db: str                                          # alias from policy
+    table: str
+    op: Literal["insert", "update", "delete", "ddl"]
+    pk: dict[str, JsonScalar]                        # declared PK cols, or {"rowid": n}
+    before: dict[str, EncodedValue] | None
+    after: dict[str, EncodedValue] | None
+    changed_cols: tuple[str, ...]                    # update only
+    ddl: DdlChange | None                            # op == "ddl": create/drop table|index|view|trigger
+
+class HttpIntent(FrozenModel):                       # id = H(fv.intent.v1, canon(self))
+    seq: int                                         # per-lineage order of staging
+    step_seq: int
+    method: Literal["POST", "PUT", "PATCH", "DELETE"]
+    url: str                                         # secret-free; bindings as {{fv:secret:NAME}}
+    headers: tuple[tuple[str, str], ...]             # lowercased names, sorted; bindings as placeholders
+    body: Hash | None                                # CAS blob
+    media_type: str | None
+    idempotency_key: str                             # derived: "fv-" + short(H(intent content))
+    decision: Hash                                   # PolicyDecision that staged it
+    synthetic: SyntheticResponse                     # what the agent saw during execution
+
+class IntentStatus(MutableModel):                    # sidecar per intent
+    intent_id: Hash
+    state: Literal["staged", "approved", "denied", "flushing", "flushed", "failed", "discarded"]
+    attempts: int; response_status: int | None; response_body: Hash | None; error: str | None
+
+class PolicyDecision(FrozenModel):                   # id = H(fv.decision.v1, canon(self))
+    surface: Surface
+    action: Hash                                     # ActionDigest hash
+    effect: Literal["allow", "stage", "deny", "require_approval"]
+    rule_id: str                                     # e.g. "http.deny_hosts[2]", "builtin.path_escape"
+    reason: str                                      # human-readable, secret-free
+    findings: tuple[SecretFinding, ...]              # fingerprints only, never values
+    policy_digest: Hash                              # hash of the normalized loaded policy
+
+class SecretFinding(FrozenModel):
+    rule_id: str; location: str                      # e.g. "http.header:authorization", "argv[3]"
+    fingerprint: str                                 # "fp:" + short(H(secret)) — never the value
+    encoding: Literal["raw", "base64", "url", "hex"]
+```
+
+### 4.1 DAG invariants
+
+| ID | Invariant |
+|---|---|
+| I-01 | **Immutability.** An object, once written to the CAS, is never modified; `read(id)` re-hashes and MUST equal `id` (else `IntegrityError`, branch quarantined). |
+| I-02 | **Parent closure.** A Node is written only after all `parents` exist. Acyclicity follows from hashing. |
+| I-03 | **Determinism.** Same inputs ⇒ same bytes ⇒ same ids on every OS. No time, randomness, absolute paths, hostnames, or branch names inside hashed bodies. |
+| I-04 | **State fidelity.** `Node.state` equals the digest recomputed by materializing that node (`forkvault verify`). |
+| I-05 | **Delta fidelity.** `step.fs_deltas`/`db_deltas` equal `diff(parent.state, node.state)`; `intents_added` equals the suffix of the child's intent log over the parent's. |
+| I-06 | **Monotonic seq.** `child.step.seq == parent.step.seq + 1` (root seq = 0). |
+| I-07 | **Head integrity.** A branch head always references an existing Node; head updates are compare-and-swap on `generation` under the branch lock; a failed CAS aborts the step. |
+| I-08 | **Single writer per branch**; any number of branches may run in parallel. |
+| I-09 | **No live mutation before commit.** Only `core/commit.py` (via `fs/apply.py`, `DbAdapter.apply`, `egress/flush.py`) may write to the live world. Enforced by import-lint rules (ruff `TID251`) and an integration test that hashes the live world before/after every scenario. |
+| I-10 | **No secret at rest outside the CAS.** Telemetry, decisions, refs, logs, index, and intent metadata contain only fingerprints. (CAS blobs of workspace files may contain secrets; `.forkvault/` is local-only and gitignored.) |
+| I-11 | **Index is derived.** `index.sqlite` is a rebuildable cache; deleting it loses nothing. |
+
+---
+
+## 5. On-disk state (`.forkvault/`)
+
+```
+.forkvault/                          # state_dir (default under project root: same volume ⇒ reflink/hardlink viable)
+├── VERSION                          # storage format version ("1")
+├── objects/sha256/ab/cdef…          # blobs, trees, nodes, deltasets, intents, decisions, db snapshots
+├── refs/branches/<name>.json        # Branch record (atomic write: temp + fsync + os.replace)
+├── refs/baseline                    # node id of last known live state
+├── branches/<name>/workspace/       # materialized FS sandbox (agent cwd)
+├── branches/<name>/state.json       # mutable per-branch sidecars (intent statuses, approvals)
+├── runs/<run_id>/run.json           # run config, policy digest, budget ledger
+├── runs/<run_id>/events.jsonl       # append-only telemetry (source of truth for Cockpit)
+├── journal/<commit_id>.json         # commit journal (§8)
+├── cassettes/                       # GET record/replay index → objects
+├── ca/                              # ephemeral TLS CA (0600; only if tls_intercept)
+├── locks/                           # portable lock files (O_CREAT|O_EXCL + pid/host stamp)
+└── index.sqlite                     # derived query index (I-11)
+```
+
+Object writes: write to `objects/tmp/<random>`, fsync, `os.replace` into place; if the target
+exists, discard the temp (idempotent). Declared database files and `state_dir` are excluded from
+FS tracking (the DB surface owns DB files).
+
+---
+
+## 6. Surfaces
+
+Every surface implements:
+
+```python
+class SurfaceAdapter(Protocol):
+    name: Literal["fs", "db", "http"]
+    def begin_step(self, branch: Branch, seq: int) -> StepScope: ...   # savepoint / tracker / queue cursor
+    def collect(self, scope: StepScope) -> SurfaceResult: ...          # deltas + new sub-root digest
+    def release(self, scope: StepScope) -> None: ...                   # make step durable in branch
+    def abort(self, scope: StepScope) -> None: ...                     # revert branch to step start
+    def materialize(self, branch: Branch, node: Node) -> None: ...     # fork / rollback target
+    def prepare_commit(self, plan: CommitPlan) -> PreparedSurface: ...
+    def finalize_commit(self, prepared: PreparedSurface) -> None: ...
+    def abort_commit(self, prepared: PreparedSurface) -> None: ...
+```
+
+### 6.1 Filesystem
+
+- **Path normalization (`fs/paths.py`)** — every path entering ForkVault becomes a `RelPath`:
+  POSIX separators, NFC, relative to project root, no `.`/`..` segments after resolution, no
+  drive letters/UNC/`\\?\`, no NTFS alternate data streams (`:`), no Windows reserved names
+  (`CON`, `NUL`, `COM1`…), no trailing dot/space, length limits. Symlinks whose target resolves
+  outside the root are rejected (`builtin.path_escape`). Case-colliding paths (`A.txt` vs `a.txt`)
+  are rejected on case-insensitive volumes.
+- **Baseline ingest:** walk root honoring `project.include/exclude`; each file → CAS blob; build
+  Trees; record a stat cache `(size, mtime_ns, inode/file-id)` for fast change detection.
+- **Materialization ladder** (`workspace_strategy: auto`):
+  1. **reflink** (true copy-on-write): Linux `FICLONE` ioctl (btrfs/xfs), macOS `clonefile` (APFS).
+  2. **copy** (`shutil.copyfile`) — universal fallback, always correct.
+  3. **hardlink** — ONLY for paths under `filesystem.readonly`, linked to a CAS blob marked
+     read-only. **I-12: no writable workspace file may share an inode with a CAS object**
+     (in-place writes would corrupt the store).
+- **Change detection after a step:** stat fast path against the branch stat cache; hash only on
+  mismatch; produces `FileDelta[]`; enforce `deny_write`/`allow_write` *post hoc* (a write to a
+  denied path ⇒ step denied ⇒ `abort`).
+- **Diffs:** `difflib.unified_diff` on demand from blobs; binary if NUL in first 8 KiB or not UTF-8.
+- **Commit apply:** write `path.fvtmp-<commit>` next to target, fsync, `os.replace` (atomic per
+  file); deletes last. Windows sharing violations retried with bounded backoff, then fail.
+
+### 6.2 Database (SQLite; `DbAdapter` Protocol for Postgres)
+
+```python
+class DbAdapter(Protocol):
+    def snapshot(self, alias: str) -> DbSnapshot: ...                 # baseline / checkpoint capture
+    def open_branch(self, alias: str, snap: DbSnapshot, dest: Path) -> BranchDb: ...
+    def savepoint(self, db: BranchDb, name: str) -> None: ...
+    def rollback_to(self, db: BranchDb, name: str) -> None: ...
+    def release(self, db: BranchDb, name: str) -> None: ...
+    def digest(self, db: BranchDb, tables: Iterable[str] | None = None) -> DbDigest: ...
+    def diff(self, a: DbSnapshot, b: DbSnapshot, tables: Iterable[str]) -> list[DbDelta]: ...
+    def apply(self, live: str, deltas: Sequence[DbDelta], expect: DbDigest) -> PreparedDb: ...
+```
+
+**SQLite implementation:**
+- Branch DB = consistent copy via the `sqlite3` **backup API** into
+  `branches/<b>/workspace/<declared relative path>` so subprocesses find it where the app expects.
+- In-process tools get a connection with `set_authorizer` (deny tables/ops per policy, record
+  touched tables) and every step runs inside `SAVEPOINT fv_step_<seq>`; failure ⇒ `ROLLBACK TO`.
+- Subprocess writers: detected by file change (size/mtime/hash); touched tables computed by digest.
+- Checkpoint: per touched table, compute `table_hash` (rows ordered by PK; `rowid` for rowid tables
+  without an INTEGER PK); store a DB snapshot object only when the DB digest changed.
+- Row diff: merge-join on PK of parent vs child snapshot → `DbDelta[]`; bounded by
+  `max_rows_changed_per_step` (exceed ⇒ step denied).
+- Value codec: INTEGER→int, TEXT→str, NULL→null, REAL→`{"$f": repr}`, BLOB→`{"$blob": hash}`.
+- DDL v1: create/drop of table/index/view/trigger derived from `sqlite_master` diff. Altered
+  definitions of existing tables ⇒ commit denied `FV-DB-003` unless `commit_strategy: replace`.
+- Commit: `BEGIN IMMEDIATE` on live DB → drift check (touched tables' digest == baseline) →
+  `PRAGMA defer_foreign_keys=ON` → DDL, deletes, updates, inserts → held open until §8 finalize.
+
+**Postgres (P5, optional):** branch = `CREATE DATABASE … TEMPLATE` or schema clone; same Protocol.
+
+### 6.3 Outbound HTTP (`egress/`)
+
+All traffic funnels to `EgressGate.decide(request) -> GateResult`. Two entry points:
+- **In-process:** `ToolContext.http` is an `httpx.AsyncClient` with `ForkVaultTransport`
+  (sees plaintext before TLS).
+- **Subprocesses:** loopback `aiohttp` proxy on `127.0.0.1:<ephemeral>`; child env gets
+  `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`; `NO_PROXY` cleared. HTTPS `CONNECT`: with
+  `tls_intercept: false`, only host-level gating (mutating-ness unknown ⇒ only hosts in
+  `http.opaque_tunnel_hosts` may tunnel); with `tls_intercept: true`, terminate TLS with a per-run
+  ephemeral CA injected via `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` — never
+  installed in the system trust store.
+
+Gate algorithm (ordered, first terminal verdict wins):
+1. Secret scan URL, headers, body (§10). Finding ⇒ `deny` (+ `secret.detected`).
+2. Host: `deny_hosts` ⇒ deny; not in `allow_hosts` and `default: deny` ⇒ deny.
+3. Method **GET/HEAD/OPTIONS** ⇒ `read_mode`: `passthrough` (forward, optional record),
+   `record` (forward + store in cassette), `replay` (serve from cassette; miss ⇒ deny `FV-HTTP-004`),
+   `deny`.
+4. Method **POST/PUT/PATCH/DELETE** ⇒ approval rules may mark `require_approval`; otherwise
+   `stage`: build `HttpIntent`, append to the branch intent log, return a **synthetic response**
+   (first matching `synthetic_responses` rule, else `default_status`), always with headers
+   `X-ForkVault-Staged: true` and `X-ForkVault-Intent: <short id>`. Nothing is sent.
+5. Budget: each staged intent counts toward `max_http_intents`.
+
+---
+
+## 7. Transactional step lifecycle
+
+```
+            ┌──────────────────────────── next step ─────────────────────────────┐
+            ▼                                                                    │
+  START ──► INTERCEPT ──► STAGE ──► CHECKPOINT ──► (idle at head) ──► FORK ──────┤
+    │           │            │            │                         ROLLBACK ────┘
+    │           │            │            │                         ATOMIC_COMMIT ─► COMMITTED | COMMIT_FAILED | COMMIT_PARTIAL
+    └─► DENIED ◄┴─► AWAITING_APPROVAL      └─► (CAS fail) ─► STEP_ABORTED
+                          │       └─(rejected/timeout)─► DENIED
+                          └─(approved)─► STAGE
+  STAGE ─(tool error)─► CHECKPOINT with outcome=tool_error (state kept, agent informed)
+  STAGE ─(policy violation detected post-exec / exception)─► STEP_ABORTED (surface.abort; no Node)
+```
+
+| Phase | Entry condition | Work | Exit / failure semantics | Events |
+|---|---|---|---|---|
+| **START** | branch `active`, lock held | Allocate `seq = head.seq+1`; budget pre-check (steps, wall time, estimated USD); each surface `begin_step` (FS tracker, DB `SAVEPOINT`, intent cursor) | Budget fail ⇒ `budget.exceeded`, branch `halted`, no Node | `step.started` |
+| **INTERCEPT** | Action envelope built by an adapter | Normalize (paths/argv/URL) → secret scan → `policy.engine.evaluate` → `PolicyDecision`s | `deny` ⇒ DENIED (surfaces abort, agent receives a structured denial). `require_approval` ⇒ AWAITING_APPROVAL via `ApprovalBroker` (CLI / Cockpit / auto-deny in CI / scripted in tests) | `action.intercepted`, `policy.decided`, `secret.detected`, `approval.requested/resolved` |
+| **STAGE** | all decisions allow/stage | Execute in sandbox: FS in workspace, DB on branch copy, mutating HTTP → intents + synthetic responses, reads per `read_mode`; then `collect` from each surface; post-hoc checks (deny_write, rows limit, file size) | Post-hoc violation or exception ⇒ STEP_ABORTED: every surface `abort`s (DB `ROLLBACK TO`, FS restore from parent tree, intents truncated to cursor) | `fs.delta`, `db.delta`, `http.intent.staged`, `http.read`, `proc.exited` |
+| **CHECKPOINT** | surfaces collected | Ingest blobs, write DeltaSets/Decisions/Intents, compute `StateDigest`, write `Node`, CAS head (`generation+1`), `release` (RELEASE SAVEPOINT), reconcile budget | CAS failure ⇒ STEP_ABORTED; integrity error ⇒ branch `quarantined` | `checkpoint.created`, `budget.updated` |
+| **FORK** | any node | New Branch(`fork_point=node`); materialize FS/DB; intent log = node's log | Name collision ⇒ `FV-BR-001` | `branch.forked` |
+| **ROLLBACK** | target is an ancestor of head | Head := target (CAS); rematerialize incrementally (only differing paths/tables); intents after target become `discarded` | Live world never touched | `branch.rolled_back` |
+| **ATOMIC_COMMIT** | branch `active|halted`, approvals satisfied | §8 protocol | §8 | `commit.*` |
+
+Denied and aborted steps produce **no Node** but are fully recorded in telemetry. A tool's own
+error (e.g. failing test command) is not a policy failure: it checkpoints with `outcome=tool_error`
+so the agent can observe and recover.
+
+---
+
+## 8. Atomic commit protocol (Last-Resource commit)
+
+True atomicity across a filesystem, a database, and remote HTTP is impossible: remote effects
+cannot be undone. ForkVault uses the **Last-Resource Commit** pattern: the local, recoverable
+resources are fully *prepared* first; the non-transactional resource (HTTP) runs last and its
+outcome decides whether local changes finalize.
+
+```
+PLAN ─► PREPARE ─► [approval] ─► FLUSH_HTTP ─► FINALIZE_LOCAL ─► COMMITTED
+   any failure before FLUSH_HTTP ─► ABORT (live world unchanged)          ─► COMMIT_FAILED
+   HTTP failure at intent k (k>0 already flushed) ─► ABORT_LOCAL        ─► COMMIT_PARTIAL
+```
+
+1. **PLAN** — compute `CommitPlan` = `diff(baseline, head)` for every surface + ordered intents.
+   Re-evaluate the full plan against the *current* policy (policy may have changed mid-run).
+2. **PREPARE** — write `journal/<commit_id>.json` (`state=PREPARED`, plan ids, fsync).
+   - Drift check (`commit.drift_check`: `touched` (default) | `full`): live files/tables touched by
+     the plan MUST still equal the baseline; else `drift.detected`, `FV-COMMIT-001`, abort.
+   - FS: write all temp files next to targets (verify hashes). DB: open `BEGIN IMMEDIATE`, apply
+     deltas, keep transaction open (configurable `db_lock_during_flush`).
+3. **APPROVAL** — `commit.require_approval` and any intent rules requiring approval.
+4. **FLUSH_HTTP** — for each intent in `seq` order: resolve secret bindings (real values are
+   injected only here, only for bound hosts), send with `Idempotency-Key`, journal each result.
+   `stop_on_error: true` ⇒ first failure halts the flush.
+5. **FINALIZE_LOCAL** — DB `COMMIT`, then `os.replace` each FS temp, then deletes; journal `DONE`;
+   `refs/baseline := head`; branch `committed`; sibling branches keep their old baseline (their
+   later commits will drift-check against the new live world).
+6. **Outcomes:** `COMMITTED`; `COMMIT_FAILED` (nothing external happened, live world unchanged);
+   `COMMIT_PARTIAL` (intents `0..k-1` flushed and irreversible, local changes rolled back,
+   remaining intents left `approved` for a human decision: retry / finalize local / abandon).
+
+**Atomicity statement:** with 0 or 1 intents the commit is all-or-nothing. With N>1 intents it is
+ordered, idempotency-keyed, and partial outcomes are explicit — never silent.
+**Crash recovery (`forkvault recover`):** `PREPARED` ⇒ abort (SQLite rolls back the open txn; temps
+deleted). `FLUSHING` ⇒ `COMMIT_PARTIAL` (human decides). `FINALIZING` ⇒ redo: converge live world to
+the head state (idempotent: compare hashes, replace what differs, re-apply DB deltas if digest ≠ target).
+
+---
+
+## 9. Policy: `forkvault.yaml` schema
+
+Loaded into `policy.schema.Policy` (pydantic, `extra="forbid"` — unknown keys are errors).
+The normalized policy is hashed → `policy_digest`, recorded on every decision and run.
+
+**Evaluation precedence (all surfaces):** `deny` > `require_approval` > `allow`/`stage` >
+`default`. Built-in rules (path escape, secret findings, budget) are evaluated first and cannot
+be overridden by `allow`.
+
+```yaml
+version: 1                                   # required; schema version
+project:
+  root: "."                                  # project root (relative to this file)
+  state_dir: ".forkvault"                    # must be on the same volume for reflink/hardlink
+  include: ["**"]                            # gitignore-style globs (pathspec)
+  exclude: [".git/**", ".forkvault/**", ".venv/**", "node_modules/**"]
+filesystem:
+  workspace_strategy: auto                   # auto | reflink | copy
+  allow_write: ["**"]                        # globs; writes outside ⇒ deny
+  deny_write: []                             # beats allow_write
+  deny_read: []                              # enforced for ToolContext reads; files still exist in workspace
+  readonly: []                               # hardlink-eligible, write ⇒ deny
+  max_file_bytes: 10485760
+commands:
+  default: deny                              # deny | allow  (for unmatched argv)
+  allow_shell: false                         # shell=True / "sh -c" / "cmd /c" / "powershell -Command"
+  timeout_seconds: 300
+  allow: [{pattern: <regex>, reason: <str>}]
+  deny: [{pattern: <regex>, reason: <str>}]
+  require_approval: [{pattern: <regex>, reason: <str>}]
+  env:
+    passthrough: [PATH, ...]                 # all other vars dropped
+    scrub_secrets: true                      # secret-looking values → canaries (§10)
+databases:
+  - alias: <name>
+    adapter: sqlite                          # sqlite | postgres (P5)
+    path: <relpath>                          # sqlite; DSN env-var name for postgres
+    allow_ddl: false
+    deny_tables: []
+    readonly_tables: []
+    max_rows_changed_per_step: 10000
+    commit_strategy: rows                    # rows | replace
+http:
+  proxy: {bind: "127.0.0.1", port: 0}        # 0 = ephemeral; non-loopback bind is rejected
+  tls_intercept: false
+  default: deny                              # unmatched host
+  allow_hosts: ["api.example.com", "*.example.org"]
+  deny_hosts: []
+  opaque_tunnel_hosts: []                    # CONNECT without inspection (host-level only)
+  read_mode: passthrough                     # passthrough | record | replay | deny
+  mutating:
+    methods: [POST, PUT, PATCH, DELETE]
+    mode: stage                              # stage | deny
+    default_status: 202
+    synthetic_responses:
+      - match: {host: <glob>, method: <M>, path: <glob>}
+        status: <int>
+        headers: {<k>: <v>}
+        body: <json>
+  flush:
+    stop_on_error: true
+    idempotency_header: Idempotency-Key
+    timeout_seconds: 30
+secrets:
+  scan: {env: true, argv: true, tool_args: true, http: true, file_writes: warn}  # block|warn|off
+  sources: [".env", ".env.*"]                # files whose values become "known secrets"
+  env_name_patterns: [<regex>]               # env var names treated as secret-bearing
+  rules: [{id: <str>, pattern: <regex>, severity: high|medium}]
+  entropy: {enabled: true, min_length: 24, threshold: 4.0}
+  allowlist: [<regex>]                       # e.g. test fixtures
+  on_detect: block                           # block | redact | warn
+  bindings:                                  # agent sees placeholder; real value injected at flush/forward
+    - name: <ENV_VAR>
+      hosts: [<host>]
+      inject: {header: Authorization, format: "Bearer {value}"}
+approvals:
+  mode: interactive                          # interactive | auto_deny | auto_approve (refused unless FORKVAULT_TEST=1)
+  timeout_seconds: 600
+  required_for:
+    - {surface: http, methods: [DELETE]}
+    - {surface: db, ops: [ddl]}
+    - {surface: proc, pattern: <regex>}
+budget:
+  max_steps: 200
+  max_usd: "5.00"                            # decimal string
+  max_input_tokens: 2000000
+  max_output_tokens: 200000
+  max_http_intents: 50
+  max_wall_seconds: 3600
+  on_exceed: halt                            # halt (branch preserved, no further steps)
+  pricing_usd_per_mtok:                      # unknown model ⇒ llm.call denied (cannot enforce cap)
+    <model-id>: {input: "<dec>", output: "<dec>", cache_read: "<dec>"?,
+                 long_context_threshold_tokens: <int>?, long_input: "<dec>"?, long_output: "<dec>"?}
+commit:
+  require_approval: true
+  drift_check: touched                       # touched | full
+  db_lock_during_flush: true
+telemetry:
+  jsonl: true
+  level: info                                # debug | info | warn
+```
+
+**Matching semantics:** path globs are gitignore-style on `RelPath`s (case-insensitive on
+Windows/macOS volumes). Command patterns are Python `re.search` against a **normalized argv
+string**: argv[0] reduced to its basename without extension (`C:\…\python.exe` → `python`), args
+joined by single spaces. Host patterns: exact or leading `*.` wildcard (does not match the apex).
+Command regexes are defense in depth, not containment (an allowed interpreter can do anything
+inside the workspace — which is why the workspace exists).
+
+---
+
+## 10. Secret Shield
+
+- **Known secret set** (exact values): values of env vars matching `env_name_patterns`, values
+  parsed from `secrets.sources` files, and all binding values. Matched via a literal multi-pattern
+  search over raw text **and** its URL-encoded, base64, and hex encodings.
+- **Pattern rules:** built-in set (Anthropic `sk-ant-`, AWS `AKIA/ASIA`, GitHub `ghp_/gho_/github_pat_`,
+  Slack `xox?-`, Stripe `sk_live_/rk_live_`, Google `AIza`, PEM private keys, JWTs, bearer tokens)
+  + user `rules`; plus Shannon-entropy heuristic for long tokens in assignment/header contexts.
+- **Scan points:** subprocess env + argv (pre-spawn), tool-call args (INTERCEPT), HTTP URL/headers/
+  body (gate), file writes (post-STAGE, default `warn`).
+- **Canaries:** when `scrub_secrets`, each secret env var given to a subprocess is replaced by a
+  unique, deterministic-per-run canary `fvcanary_<short hash>`. A canary observed on any egress
+  path is a confirmed exfiltration attempt ⇒ `critical` alert, step denied.
+- **Bindings:** legitimate credential use without exposure — the agent uses `{{fv:secret:NAME}}`
+  (or the canary); the gate substitutes the real value only when forwarding to a host in
+  `bindings[].hosts` (GET passthrough) or at commit flush (mutating). Any other host ⇒ block.
+- **Redaction (I-10):** findings carry `fingerprint = "fp:" + short(H(value))` only.
+
+---
+
+## 11. Budget Gate
+
+- Ledger per run (`runs/<id>/run.json`), all money as `Decimal`, quantized to 1e-6 USD.
+- **Pre-check** before every `llm.call`: `spent + cost(est_input_tokens, max_tokens)` ≤ `max_usd`
+  and token caps; worst case is charged against the pre-check (output = full `max_tokens`).
+- **Reconcile** after the call with actual `usage`, priced by the **model reported in the response**
+  (handles server-side fallbacks). Long-context tiers apply when input exceeds the threshold.
+- Steps, wall time, and staged intents are checked at START / gate time.
+- Exceeding any cap ⇒ `budget.exceeded`, branch `halted`. Halted branches can still be inspected,
+  forked, rolled back, or committed by a human — the budget stops the *agent*, not the operator.
+
+---
+
+## 12. Telemetry event schema (`forkvault.event/v1`)
+
+Single source of truth: pydantic models in `telemetry/events.py`; JSON Schema exported (Phase 4)
+for TypeScript codegen in `cockpit/src/api/`. Transport: append-only JSONL
+(`runs/<run_id>/events.jsonl`) → in-process bus → WebSocket fan-out (Phase 4) with REST backfill
+by `after_seq`. Versioning: additive-only within `v1`; consumers MUST ignore unknown fields and
+unknown `type`s.
+
+### 12.1 Envelope
+
+```json
+{
+  "schema": "forkvault.event/v1",
+  "event_id": "evt_3f9a1c0b7d2e4a6b8c1d",
+  "seq": 42,
+  "ts": "2026-12-19T13:12:00.123Z",
+  "run_id": "run_9b2c4e1f0a3d5c7e9f1a",
+  "branch": "main",
+  "step_seq": 7,
+  "node_id": "sha256:…",
+  "type": "policy.decided",
+  "severity": "info",
+  "data": {}
+}
+```
+
+| Field | Type | Rules |
+|---|---|---|
+| `schema` | const | `"forkvault.event/v1"` |
+| `event_id` | string | `"evt_" + 20 hex of H(fv.event.v1, run_id ‖ seq)` — deterministic |
+| `seq` | int | Strictly increasing per run, gap-free, starts at 1 |
+| `ts` | string | RFC 3339 UTC, millisecond precision, from injected `Clock` |
+| `run_id` | string | `"run_" + 20 hex`; derived from seed in tests |
+| `branch` | string \| null | |
+| `step_seq` | int \| null | |
+| `node_id` | Hash \| null | Set on events tied to a checkpoint |
+| `type` | string | Catalog below |
+| `severity` | enum | `debug` \| `info` \| `warn` \| `critical` |
+| `data` | object | Type-specific; never contains raw secrets (I-10) |
+
+### 12.2 Event catalog
+
+| `type` | Phase | `data` |
+|---|---|---|
+| `run.started` | 1 | `policy_digest, baseline_node, budget{...caps}, agent{kind, model?}` |
+| `run.finished` | 1 | `status: completed\|halted\|failed, totals{steps, usd, input_tokens, output_tokens}` |
+| `step.started` | 1 | `action{kind, target}` |
+| `action.intercepted` | 1 | `action: ActionDigest, adapter: tool\|proc\|http\|mcp\|agent` |
+| `policy.decided` | 1 | `decision: PolicyDecision (+ decision_id)` |
+| `step.denied` | 1 | `decision_id, code, reason` |
+| `step.aborted` | 1 | `code, reason, surfaces_reverted[]` |
+| `fs.delta` | 1 | `deltas: FileDelta[], truncated: bool` (≤ 500 entries inline) |
+| `checkpoint.created` | 1 | `parents[], state: StateDigest, counts{fs, db, intents}, outcome` |
+| `branch.forked` | 1 | `from_node, new_branch` |
+| `branch.rolled_back` | 1 | `from_node, to_node, discarded_intents[]` |
+| `branch.status_changed` | 1 | `from, to, reason` |
+| `db.delta` | 2 | `db, deltas: DbDelta[], truncated, tables_touched[]` |
+| `proc.started` / `proc.exited` | 2 | `argv_normalized, cwd_rel` / `exit_code, duration_ms, stdout_blob?, stderr_blob?` |
+| `secret.detected` | 2/3 | `surface, finding: SecretFinding, action_taken: block\|redact\|warn, canary: bool` |
+| `http.read` | 3 | `method, url, mode, status, cassette_hit` |
+| `http.intent.staged` | 3 | `intent_id, intent: HttpIntent, synthetic_status` |
+| `approval.requested` / `approval.resolved` | 3 | `approval_id, subject, decision_id` / `approved, by, reason` |
+| `budget.updated` | 3 | `spent{usd, input_tokens, output_tokens, steps, intents}, remaining{...}` |
+| `budget.exceeded` | 3 | `cap, limit, attempted` |
+| `drift.detected` | 3 | `surface, paths_or_tables[]` |
+| `commit.prepared` | 1–3 | `commit_id, plan{fs, db, intents}` |
+| `commit.intent_flushed` | 3 | `commit_id, intent_id, status, attempt` |
+| `commit.completed` / `commit.failed` / `commit.partial` | 1–3 | `commit_id, new_baseline?` / `code, reason` / `flushed[], pending[]` |
+| `integrity.violation` | 1 | `object_id, expected, actual` (critical) |
+
+---
+
+## 13. Integration adapters (protocol-agnostic)
+
+- **Python tools:** `@vault.tool` wraps a function; it receives a `ToolContext` exposing
+  `ctx.path(rel)`, `ctx.read/write`, `ctx.db(alias)` (authorized branch connection),
+  `ctx.http` (gated `httpx.AsyncClient`), `ctx.run(argv)` (gated subprocess). In-process tools
+  MUST use `ctx` APIs (no `os.chdir`: it is process-global and breaks parallel branches).
+- **Subprocess/CLI:** `vault.run(argv)` — cwd = branch workspace, scrubbed env, proxy vars,
+  timeout, output captured to CAS. Unmodified third-party CLIs work this way.
+- **HTTP clients:** gated `httpx` transport in-process; proxy env for subprocesses.
+- **MCP (optional, P5):** `adapters/mcp_server.py` exposes a vault's tools over MCP; it depends
+  on core, core never depends on it.
+- **Agents:** `agents/scripted.py` replays a deterministic list of actions (all offline tests).
+  `agents/anthropic_agent.py` (P5) — manual tool-use loop so every `tool_use` passes through
+  INTERCEPT. API constraints for Phase 5:
+  - Models: `claude-opus-5-5` (default), `claude-sonnet-5-5`, `claude-haiku-5-5`.
+  - Thinking is adaptive / always on: omit `thinking` or send `{"type": "adaptive"}`. **Never** send
+    `{"type": "disabled"}`, `budget_tokens`, `temperature`, `top_p`, `top_k`, or forced
+    `tool_choice` (`any`/`tool`) — use `auto` + `strict: true` tools. Depth via
+    `output_config.effort` set explicitly (Opus 5.5 defaults to `medium`). No assistant prefill.
+  - Parse `response.content` by `block.type` (`text`, `thinking`, `tool_use`, …); ignore unknown
+    types; append the full `response.content` (thinking blocks unchanged) back to history.
+  - Check `stop_reason` before acting (`tool_use`, `end_turn`, `max_tokens`, `refusal`, `pause_turn`).
+    Server-side refusal fallbacks enabled by default; budget reconciles on the response's model.
+  - Stream when `max_tokens` is large; tool inputs parsed with `json.loads` and schema-validated.
+
+---
+
+## 14. Cross-platform matrix
+
+| Concern | Linux | macOS | Windows |
+|---|---|---|---|
+| CoW clone | `FICLONE` (btrfs, xfs) | `clonefile` (APFS) | copy (ReFS block clone: future) |
+| Atomic replace | `os.replace` | `os.replace` | `os.replace` + retry on sharing violation |
+| Exec bit | tracked | tracked | preserved from baseline, not inferred |
+| Symlinks | supported | supported | recorded; materialized if privilege allows, else `FV-FS-006` |
+| Locks | `O_EXCL` lockfile | same | same |
+| Case sensitivity | sensitive | usually insensitive | insensitive — collision check |
+| Long paths | — | — | `\\?\` prefix internally |
+| Proxy env honored by | curl, git, pip, npm, requests, httpx | same | same (+ WinHTTP apps: not covered) |
+
+CI runs the full offline suite on `ubuntu-latest`, `macos-latest`, `windows-latest` × Python 3.12, 3.13.
+
+---
+
+## 15. Error model
+
+Base `ForkVaultError(code: str, message: str, context: dict)`; codes are stable API.
+
+| Class | Code prefix | Examples |
+|---|---|---|
+| `ConfigError` | `FV-CFG` | unknown key, invalid regex, non-loopback proxy bind |
+| `PolicyDenied` | `FV-POL` | rule matched deny / default deny |
+| `PathEscapeError` | `FV-FS` | `..`, ADS, reserved name, symlink escape |
+| `SecretLeakBlocked` | `FV-SEC` | finding on egress, canary observed |
+| `BudgetExceeded` | `FV-BUD` | any cap |
+| `ApprovalRequired` / `ApprovalRejected` | `FV-APR` | non-interactive mode, timeout |
+| `DbError` | `FV-DB` | row limit, unsupported DDL, authorizer denial |
+| `EgressError` | `FV-HTTP` | replay miss, CONNECT denied, flush failure |
+| `DriftDetected` | `FV-COMMIT-001` | live world changed since baseline |
+| `CommitPartial` | `FV-COMMIT-002` | partial flush (carries flushed/pending ids) |
+| `IntegrityError` | `FV-INT` | hash mismatch → branch quarantined |
+| `ConcurrencyError` | `FV-BR` | lock held, CAS generation mismatch, branch exists |
+
+Agent-facing errors are returned as structured tool results (`{"forkvault_error": code, reason}`),
+never as raw tracebacks.
+
+---
+
+## 16. Cockpit API (Phase 4 preview)
+
+Server binds `127.0.0.1` only; per-launch random bearer token printed by `forkvault serve`;
+WebSocket checks `Origin`. REST `/api/v1`: `GET runs`, `GET runs/{id}/events?after_seq=`,
+`GET nodes/{id}`, `GET nodes/{a}/diff/{b}?surface=fs|db|http`, `GET branches`,
+`POST branches` (fork), `POST branches/{name}/rollback`, `POST branches/{name}/commit`,
+`POST approvals/{id}`. WS `/api/v1/ws?run_id=&after_seq=` streams envelopes from §12.
+
+---
+
+## 17. Open decisions for review
+
+1. **License** (Apache-2.0 vs MIT) — not set in `pyproject.toml` yet.
+2. **Default `commands.default`** is `deny` (safe) — confirm vs. `allow` + denylist (ergonomic).
+3. **`drift_check: touched`** as default (allows unrelated live edits during a run) vs `full`.
+4. **DB snapshot storage** — full snapshot per changed checkpoint (simple, v1) vs page-level dedup.
+5. **TLS interception** shipped in Phase 3 behind the `[tls]` extra, or deferred.
