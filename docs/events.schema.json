@@ -1,0 +1,1095 @@
+{
+  "$defs": {
+    "ActionIntercepted": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Action",
+          "type": "object"
+        },
+        "adapter": {
+          "enum": [
+            "tool",
+            "proc",
+            "http",
+            "mcp",
+            "agent"
+          ],
+          "title": "Adapter",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "adapter"
+      ],
+      "title": "ActionIntercepted",
+      "type": "object"
+    },
+    "ApprovalRequested": {
+      "additionalProperties": false,
+      "properties": {
+        "approval_id": {
+          "title": "Approval Id",
+          "type": "string"
+        },
+        "decision_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decision Id"
+        },
+        "rule_id": {
+          "title": "Rule Id",
+          "type": "string"
+        },
+        "subject": {
+          "title": "Subject",
+          "type": "string"
+        }
+      },
+      "required": [
+        "approval_id",
+        "subject",
+        "decision_id",
+        "rule_id"
+      ],
+      "title": "ApprovalRequested",
+      "type": "object"
+    },
+    "ApprovalResolved": {
+      "additionalProperties": false,
+      "properties": {
+        "approval_id": {
+          "title": "Approval Id",
+          "type": "string"
+        },
+        "approved": {
+          "title": "Approved",
+          "type": "boolean"
+        },
+        "by": {
+          "title": "By",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "approval_id",
+        "approved",
+        "by",
+        "reason"
+      ],
+      "title": "ApprovalResolved",
+      "type": "object"
+    },
+    "BranchForked": {
+      "additionalProperties": false,
+      "properties": {
+        "from_node": {
+          "title": "From Node",
+          "type": "string"
+        },
+        "new_branch": {
+          "title": "New Branch",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from_node",
+        "new_branch"
+      ],
+      "title": "BranchForked",
+      "type": "object"
+    },
+    "BranchRolledBack": {
+      "additionalProperties": false,
+      "properties": {
+        "discarded_intents": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Discarded Intents",
+          "type": "array"
+        },
+        "from_node": {
+          "title": "From Node",
+          "type": "string"
+        },
+        "to_node": {
+          "title": "To Node",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from_node",
+        "to_node",
+        "discarded_intents"
+      ],
+      "title": "BranchRolledBack",
+      "type": "object"
+    },
+    "BranchStatusChanged": {
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "title": "From",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        },
+        "to": {
+          "title": "To",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "reason"
+      ],
+      "title": "BranchStatusChanged",
+      "type": "object"
+    },
+    "BudgetExceededEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "attempted": {
+          "$ref": "#/$defs/JsonValue"
+        },
+        "cap": {
+          "title": "Cap",
+          "type": "string"
+        },
+        "limit": {
+          "$ref": "#/$defs/JsonValue"
+        }
+      },
+      "required": [
+        "cap",
+        "limit",
+        "attempted"
+      ],
+      "title": "BudgetExceededEvent",
+      "type": "object"
+    },
+    "BudgetUpdated": {
+      "additionalProperties": false,
+      "properties": {
+        "remaining": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Remaining",
+          "type": "object"
+        },
+        "spent": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Spent",
+          "type": "object"
+        }
+      },
+      "required": [
+        "spent",
+        "remaining"
+      ],
+      "title": "BudgetUpdated",
+      "type": "object"
+    },
+    "CheckpointCreated": {
+      "additionalProperties": false,
+      "properties": {
+        "counts": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Counts",
+          "type": "object"
+        },
+        "outcome": {
+          "enum": [
+            "ok",
+            "tool_error"
+          ],
+          "title": "Outcome",
+          "type": "string"
+        },
+        "parents": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Parents",
+          "type": "array"
+        },
+        "state": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "State",
+          "type": "object"
+        }
+      },
+      "required": [
+        "parents",
+        "state",
+        "counts",
+        "outcome"
+      ],
+      "title": "CheckpointCreated",
+      "type": "object"
+    },
+    "CommitCompleted": {
+      "additionalProperties": false,
+      "properties": {
+        "commit_id": {
+          "title": "Commit Id",
+          "type": "string"
+        },
+        "new_baseline": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "New Baseline"
+        }
+      },
+      "required": [
+        "commit_id",
+        "new_baseline"
+      ],
+      "title": "CommitCompleted",
+      "type": "object"
+    },
+    "CommitFailed": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "commit_id": {
+          "title": "Commit Id",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit_id",
+        "code",
+        "reason"
+      ],
+      "title": "CommitFailed",
+      "type": "object"
+    },
+    "CommitIntentFlushed": {
+      "additionalProperties": false,
+      "properties": {
+        "attempt": {
+          "title": "Attempt",
+          "type": "integer"
+        },
+        "commit_id": {
+          "title": "Commit Id",
+          "type": "string"
+        },
+        "intent_id": {
+          "title": "Intent Id",
+          "type": "string"
+        },
+        "ok": {
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Status"
+        }
+      },
+      "required": [
+        "commit_id",
+        "intent_id",
+        "status",
+        "attempt",
+        "ok"
+      ],
+      "title": "CommitIntentFlushed",
+      "type": "object"
+    },
+    "CommitPartial": {
+      "additionalProperties": false,
+      "properties": {
+        "commit_id": {
+          "title": "Commit Id",
+          "type": "string"
+        },
+        "flushed": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Flushed",
+          "type": "array"
+        },
+        "pending": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Pending",
+          "type": "array"
+        }
+      },
+      "required": [
+        "commit_id",
+        "flushed",
+        "pending"
+      ],
+      "title": "CommitPartial",
+      "type": "object"
+    },
+    "CommitPrepared": {
+      "additionalProperties": false,
+      "properties": {
+        "commit_id": {
+          "title": "Commit Id",
+          "type": "string"
+        },
+        "plan": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Plan",
+          "type": "object"
+        }
+      },
+      "required": [
+        "commit_id",
+        "plan"
+      ],
+      "title": "CommitPrepared",
+      "type": "object"
+    },
+    "DbDeltaEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "db": {
+          "title": "Db",
+          "type": "string"
+        },
+        "deltas": {
+          "items": {
+            "additionalProperties": {
+              "$ref": "#/$defs/JsonValue"
+            },
+            "type": "object"
+          },
+          "title": "Deltas",
+          "type": "array"
+        },
+        "tables_touched": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Tables Touched",
+          "type": "array"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "db",
+        "deltas",
+        "truncated",
+        "tables_touched"
+      ],
+      "title": "DbDeltaEvent",
+      "type": "object"
+    },
+    "DriftDetected": {
+      "additionalProperties": false,
+      "properties": {
+        "paths_or_tables": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Paths Or Tables",
+          "type": "array"
+        },
+        "surface": {
+          "title": "Surface",
+          "type": "string"
+        }
+      },
+      "required": [
+        "surface",
+        "paths_or_tables"
+      ],
+      "title": "DriftDetected",
+      "type": "object"
+    },
+    "EventEnvelope": {
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Branch"
+        },
+        "data": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Data",
+          "type": "object"
+        },
+        "event_id": {
+          "pattern": "^evt_[0-9a-f]{20}$",
+          "title": "Event Id",
+          "type": "string"
+        },
+        "node_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Node Id"
+        },
+        "run_id": {
+          "title": "Run Id",
+          "type": "string"
+        },
+        "schema": {
+          "const": "forkvault.event/v1",
+          "default": "forkvault.event/v1",
+          "title": "Schema",
+          "type": "string"
+        },
+        "seq": {
+          "minimum": 1,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "severity": {
+          "enum": [
+            "debug",
+            "info",
+            "warn",
+            "critical"
+          ],
+          "title": "Severity",
+          "type": "string"
+        },
+        "step_seq": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Step Seq"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "string"
+        },
+        "type": {
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "event_id",
+        "seq",
+        "ts",
+        "run_id",
+        "branch",
+        "step_seq",
+        "node_id",
+        "type",
+        "severity",
+        "data"
+      ],
+      "title": "EventEnvelope",
+      "type": "object"
+    },
+    "FsDeltaEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "deltas": {
+          "items": {
+            "additionalProperties": {
+              "$ref": "#/$defs/JsonValue"
+            },
+            "type": "object"
+          },
+          "title": "Deltas",
+          "type": "array"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "deltas",
+        "truncated"
+      ],
+      "title": "FsDeltaEvent",
+      "type": "object"
+    },
+    "HttpIntentStaged": {
+      "additionalProperties": false,
+      "properties": {
+        "intent": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Intent",
+          "type": "object"
+        },
+        "intent_id": {
+          "title": "Intent Id",
+          "type": "string"
+        },
+        "synthetic_status": {
+          "title": "Synthetic Status",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "intent_id",
+        "intent",
+        "synthetic_status"
+      ],
+      "title": "HttpIntentStaged",
+      "type": "object"
+    },
+    "HttpRead": {
+      "additionalProperties": false,
+      "properties": {
+        "cassette_hit": {
+          "title": "Cassette Hit",
+          "type": "boolean"
+        },
+        "method": {
+          "title": "Method",
+          "type": "string"
+        },
+        "mode": {
+          "title": "Mode",
+          "type": "string"
+        },
+        "status": {
+          "title": "Status",
+          "type": "integer"
+        },
+        "url": {
+          "title": "Url",
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "url",
+        "mode",
+        "status",
+        "cassette_hit"
+      ],
+      "title": "HttpRead",
+      "type": "object"
+    },
+    "IntegrityViolation": {
+      "additionalProperties": false,
+      "properties": {
+        "actual": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Actual"
+        },
+        "expected": {
+          "title": "Expected",
+          "type": "string"
+        },
+        "object_id": {
+          "title": "Object Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "object_id",
+        "expected",
+        "actual"
+      ],
+      "title": "IntegrityViolation",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "PolicyDecided": {
+      "additionalProperties": false,
+      "properties": {
+        "decision": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Decision",
+          "type": "object"
+        },
+        "decision_id": {
+          "title": "Decision Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "decision",
+        "decision_id"
+      ],
+      "title": "PolicyDecided",
+      "type": "object"
+    },
+    "ProcExited": {
+      "additionalProperties": false,
+      "properties": {
+        "duration_ms": {
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "exit_code": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Exit Code"
+        },
+        "stderr_blob": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Stderr Blob"
+        },
+        "stdout_blob": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Stdout Blob"
+        },
+        "timed_out": {
+          "title": "Timed Out",
+          "type": "boolean"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "exit_code",
+        "duration_ms",
+        "stdout_blob",
+        "stderr_blob",
+        "timed_out",
+        "truncated"
+      ],
+      "title": "ProcExited",
+      "type": "object"
+    },
+    "ProcStarted": {
+      "additionalProperties": false,
+      "properties": {
+        "argv_normalized": {
+          "title": "Argv Normalized",
+          "type": "string"
+        },
+        "cwd_rel": {
+          "title": "Cwd Rel",
+          "type": "string"
+        }
+      },
+      "required": [
+        "argv_normalized",
+        "cwd_rel"
+      ],
+      "title": "ProcStarted",
+      "type": "object"
+    },
+    "RunFinished": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "completed",
+            "halted",
+            "failed"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "totals": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Totals",
+          "type": "object"
+        }
+      },
+      "required": [
+        "status",
+        "totals"
+      ],
+      "title": "RunFinished",
+      "type": "object"
+    },
+    "RunStarted": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Agent",
+          "type": "object"
+        },
+        "baseline_node": {
+          "title": "Baseline Node",
+          "type": "string"
+        },
+        "budget": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Budget",
+          "type": "object"
+        },
+        "policy_digest": {
+          "title": "Policy Digest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "policy_digest",
+        "baseline_node",
+        "budget",
+        "agent"
+      ],
+      "title": "RunStarted",
+      "type": "object"
+    },
+    "SecretDetected": {
+      "additionalProperties": false,
+      "properties": {
+        "action_taken": {
+          "enum": [
+            "block",
+            "redact",
+            "warn"
+          ],
+          "title": "Action Taken",
+          "type": "string"
+        },
+        "canary": {
+          "title": "Canary",
+          "type": "boolean"
+        },
+        "finding": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Finding",
+          "type": "object"
+        },
+        "surface": {
+          "title": "Surface",
+          "type": "string"
+        }
+      },
+      "required": [
+        "surface",
+        "finding",
+        "action_taken",
+        "canary"
+      ],
+      "title": "SecretDetected",
+      "type": "object"
+    },
+    "StepAborted": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        },
+        "surfaces_reverted": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Surfaces Reverted",
+          "type": "array"
+        }
+      },
+      "required": [
+        "code",
+        "reason",
+        "surfaces_reverted"
+      ],
+      "title": "StepAborted",
+      "type": "object"
+    },
+    "StepDenied": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "decision_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decision Id"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        },
+        "rule_id": {
+          "title": "Rule Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "decision_id",
+        "code",
+        "reason",
+        "rule_id"
+      ],
+      "title": "StepDenied",
+      "type": "object"
+    },
+    "StepStarted": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Action",
+          "type": "object"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "title": "StepStarted",
+      "type": "object"
+    }
+  },
+  "$id": "https://forkvault.dev/schemas/event-v1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "forkvault.event/v1: the envelope and the data payload of every event type.",
+  "properties": {
+    "data": {
+      "additionalProperties": false,
+      "properties": {
+        "action.intercepted": {
+          "$ref": "#/$defs/ActionIntercepted"
+        },
+        "approval.requested": {
+          "$ref": "#/$defs/ApprovalRequested"
+        },
+        "approval.resolved": {
+          "$ref": "#/$defs/ApprovalResolved"
+        },
+        "branch.forked": {
+          "$ref": "#/$defs/BranchForked"
+        },
+        "branch.rolled_back": {
+          "$ref": "#/$defs/BranchRolledBack"
+        },
+        "branch.status_changed": {
+          "$ref": "#/$defs/BranchStatusChanged"
+        },
+        "budget.exceeded": {
+          "$ref": "#/$defs/BudgetExceededEvent"
+        },
+        "budget.updated": {
+          "$ref": "#/$defs/BudgetUpdated"
+        },
+        "checkpoint.created": {
+          "$ref": "#/$defs/CheckpointCreated"
+        },
+        "commit.completed": {
+          "$ref": "#/$defs/CommitCompleted"
+        },
+        "commit.failed": {
+          "$ref": "#/$defs/CommitFailed"
+        },
+        "commit.intent_flushed": {
+          "$ref": "#/$defs/CommitIntentFlushed"
+        },
+        "commit.partial": {
+          "$ref": "#/$defs/CommitPartial"
+        },
+        "commit.prepared": {
+          "$ref": "#/$defs/CommitPrepared"
+        },
+        "db.delta": {
+          "$ref": "#/$defs/DbDeltaEvent"
+        },
+        "drift.detected": {
+          "$ref": "#/$defs/DriftDetected"
+        },
+        "fs.delta": {
+          "$ref": "#/$defs/FsDeltaEvent"
+        },
+        "http.intent.staged": {
+          "$ref": "#/$defs/HttpIntentStaged"
+        },
+        "http.read": {
+          "$ref": "#/$defs/HttpRead"
+        },
+        "integrity.violation": {
+          "$ref": "#/$defs/IntegrityViolation"
+        },
+        "policy.decided": {
+          "$ref": "#/$defs/PolicyDecided"
+        },
+        "proc.exited": {
+          "$ref": "#/$defs/ProcExited"
+        },
+        "proc.started": {
+          "$ref": "#/$defs/ProcStarted"
+        },
+        "run.finished": {
+          "$ref": "#/$defs/RunFinished"
+        },
+        "run.started": {
+          "$ref": "#/$defs/RunStarted"
+        },
+        "secret.detected": {
+          "$ref": "#/$defs/SecretDetected"
+        },
+        "step.aborted": {
+          "$ref": "#/$defs/StepAborted"
+        },
+        "step.denied": {
+          "$ref": "#/$defs/StepDenied"
+        },
+        "step.started": {
+          "$ref": "#/$defs/StepStarted"
+        }
+      },
+      "required": [
+        "action.intercepted",
+        "approval.requested",
+        "approval.resolved",
+        "branch.forked",
+        "branch.rolled_back",
+        "branch.status_changed",
+        "budget.exceeded",
+        "budget.updated",
+        "checkpoint.created",
+        "commit.completed",
+        "commit.failed",
+        "commit.intent_flushed",
+        "commit.partial",
+        "commit.prepared",
+        "db.delta",
+        "drift.detected",
+        "fs.delta",
+        "http.intent.staged",
+        "http.read",
+        "integrity.violation",
+        "policy.decided",
+        "proc.exited",
+        "proc.started",
+        "run.finished",
+        "run.started",
+        "secret.detected",
+        "step.aborted",
+        "step.denied",
+        "step.started"
+      ],
+      "title": "EventDataMap",
+      "type": "object"
+    },
+    "envelope": {
+      "$ref": "#/$defs/EventEnvelope"
+    }
+  },
+  "required": [
+    "envelope",
+    "data"
+  ],
+  "title": "ForkVaultEventCatalog",
+  "type": "object"
+}

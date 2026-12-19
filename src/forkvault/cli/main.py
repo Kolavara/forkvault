@@ -1,5 +1,5 @@
 """``forkvault`` CLI: init status log diff compare fork rollback commit verify recover run intents
-serve openapi."""
+serve openapi event-schema."""
 
 from __future__ import annotations
 
@@ -269,12 +269,21 @@ def serve(
     project: ProjectOpt = Path(),
 ) -> None:
     """Start the Cockpit API (FastAPI + WebSocket) on loopback."""
-    from forkvault.server.launch import ServeOptions, build_state, run_server  # noqa: PLC0415
+    from forkvault.server.launch import (  # noqa: PLC0415
+        ServeOptions,
+        build_state,
+        cockpit_url,
+        run_server,
+    )
 
     def go() -> None:
         opts = ServeOptions(project, host, port, branch, token, static_dir)
         state = build_state(opts)
         console.print(f"ForkVault Cockpit API on http://{host}:{port}  (branch {branch})")
+        if state.static_dir is not None and state.static_dir.is_dir():
+            console.print(f"Cockpit: {cockpit_url(host, port, state.token)}", markup=False)
+        else:
+            console.print("Cockpit UI not built (cd cockpit && npm ci && npm run build)")
         console.print(f"bearer token: {state.token}", markup=False)
         run_server(state, host, port)
 
@@ -287,6 +296,14 @@ def openapi(out: Path = Path("docs") / "openapi.json") -> None:
     from forkvault.server.openapi import write_openapi  # noqa: PLC0415
 
     console.print(f"wrote {write_openapi(out).as_posix()}")
+
+
+@app.command("event-schema")
+def event_schema(out: Path = Path("docs") / "events.schema.json") -> None:
+    """Write the deterministic JSON Schema of the telemetry event catalog (Cockpit codegen)."""
+    from forkvault.telemetry.jsonschema import write_event_schema  # noqa: PLC0415
+
+    console.print(f"wrote {write_event_schema(out).as_posix()}")
 
 
 if __name__ == "__main__":  # pragma: no cover

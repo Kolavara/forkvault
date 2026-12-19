@@ -1,0 +1,1 @@
+{"approvals":[{"approval_id":"apr_ef6d4b4d29da9c0aa697","surface":"proc","subject":"python scripts/deploy.py","rule_id":"commands.require_approval[0]","reason":"deploys need a human","branch":"careful","step_seq":15,"requested_at":"2026-12-19T11:04:09.669Z"}]}

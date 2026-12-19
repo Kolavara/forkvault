@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 import uvicorn
 
@@ -50,6 +51,13 @@ def build_state(opts: ServeOptions) -> ServerState:
         active_branch=opts.branch,
         static_dir=opts.static_dir or default_static_dir(),
     )
+
+
+def cockpit_url(host: str, port: int, token: str) -> str:
+    """Launch URL for the Cockpit. The token rides in the fragment, which browsers never send to
+    the server (so it stays out of access logs); the app strips it from the address bar."""
+    netloc = f"[{host}]" if ":" in host else host
+    return f"http://{netloc}:{port}/#token={quote(token, safe='')}"
 
 
 def run_server(state: ServerState, host: str, port: int) -> None:

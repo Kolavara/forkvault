@@ -138,15 +138,17 @@ forkvault/
 │   │   ├── views.py              #   vault state → response models
 │   │   ├── launch.py, openapi.py #   `forkvault serve` wiring; deterministic OpenAPI export
 │   └── cli/                      # P1 — typer + rich
-│       └── main.py               #   forkvault init|status|log|diff|compare|fork|rollback|commit|run|recover|serve|openapi
+│       └── main.py               #   forkvault init|status|log|diff|compare|fork|rollback|commit|run|recover|serve|openapi|event-schema
 ├── docs/openapi.json             # P3 — committed API contract (a contract test fails on drift)
+├── docs/events.schema.json       # P4 — telemetry JSON Schema from telemetry/events.py (drift-tested)
 ├── tests/
 │   ├── unit/                     # pure, fast, no I/O beyond tmp_path
 │   ├── integration/              # multi-surface scenarios with scripted agents, loopback mocks
 │   ├── contract/                 # telemetry JSON Schema + golden hash vectors
 │   └── live/                     # P5 only; marker `live`; opt-in
-├── cockpit/                      # P4 — React + TypeScript + Vite
-│   └── src/{api,components,views}/   # api/ types generated from exported JSON Schema
+├── cockpit/                      # P4 — React + TypeScript + Vite (DESIGN.md is its UI spec)
+│   ├── scripts/codegen.mjs       #   docs/*.json -> src/api/generated/*.ts (`--check` = drift gate)
+│   └── src/{api,lib,state,hooks,components}/
 └── examples/                     # P1+ runnable offline demos
 ```
 
@@ -726,8 +728,8 @@ inside the workspace — which is why the workspace exists).
 
 ## 12. Telemetry event schema (`forkvault.event/v1`)
 
-Single source of truth: pydantic models in `telemetry/events.py`; JSON Schema exported (Phase 4)
-for TypeScript codegen in `cockpit/src/api/`. Transport: append-only JSONL
+Single source of truth: pydantic models in `telemetry/events.py`; JSON Schema exported to
+`docs/events.schema.json` (Phase 4, §21) for TypeScript codegen in `cockpit/src/api/generated/`. Transport: append-only JSONL
 (`runs/<run_id>/events.jsonl`) → in-process bus → WebSocket fan-out (Phase 4) with REST backfill
 by `after_seq`. Versioning: additive-only within `v1`; consumers MUST ignore unknown fields and
 unknown `type`s.
@@ -877,7 +879,8 @@ never as raw tracebacks.
 ## 16. Cockpit API (built in Phase 3; contract in `docs/openapi.json`)
 
 The server binds loopback only (`127.0.0.1`, `::1`, `localhost`; anything else is `FV-CFG-002`).
-`forkvault serve` prints a random bearer token per launch (`--token` / `FORKVAULT_TOKEN` override).
+`forkvault serve` prints a random bearer token per launch (`--token` / `FORKVAULT_TOKEN` override)
+and, when `cockpit/dist/` exists, a launch URL `http://127.0.0.1:<port>/#token=<token>` (§21).
 Every route except `GET /api/health` needs `Authorization: Bearer <token>`. Any request that
 carries an `Origin` header must come from the allow-list: Vite dev (`localhost:5173`,
 `127.0.0.1:5173`) and the server's own origin. CORS allows the same origins, but protection does
@@ -1140,3 +1143,58 @@ commit failure or partial, and DB errors are 409.
   a contract test fails on drift. If `cockpit/dist/` exists (or `serve --static-dir` is given), it
   is mounted at `/` after the API routes. The test client needs `httpx2`, a dev dependency,
   because Starlette deprecated `httpx` for its `TestClient`.
+
+---
+
+## 21. Phase 4 implementation notes (normative where they refine earlier sections)
+
+- **Scope.** The Cockpit web app (`cockpit/`, React 19 + TypeScript + Vite) on top of the Phase 3
+  server. `cockpit/DESIGN.md` is its UI specification. The server, REST routes, and WebSocket
+  contract are unchanged except as listed here.
+- **Event JSON Schema (`telemetry/jsonschema.py`).** `event_catalog_schema()` is one JSON Schema
+  document, `ForkVaultEventCatalog`, with `envelope` (`EventEnvelope`) and `data` (one property
+  per event `type`, from `DATA_MODELS`), built with pydantic's `models_json_schema` in
+  serialization mode. `forkvault event-schema` writes `docs/events.schema.json`. A contract test
+  fails if the committed file differs from the models or misses a type.
+- **TypeScript codegen.** `cockpit/scripts/codegen.mjs` generates `src/api/generated/openapi.ts`
+  (from `docs/openapi.json`) and `src/api/generated/events.ts` (from `docs/events.schema.json`).
+  `--check` regenerates in memory and exits 1 on any difference. `npm test` runs it, so a backend
+  contract change without regenerated types fails the frontend gate. Generated files are never
+  hand-edited.
+- **Launch URL and token handling.** `server/launch.cockpit_url` puts the token in the URL
+  fragment, which browsers never send, so it stays out of server and proxy logs. The app reads it
+  once, removes it from the address bar (`history.replaceState`), and keeps it in
+  `sessionStorage`, which is scoped to the tab. A 401 or WS close `4401` clears it and returns to
+  the token gate; `4403` shows the origin error. The app never sends cookies
+  (`credentials: "omit"`).
+- **Client security posture.** The production build has a Content-Security-Policy meta tag:
+  `default-src 'none'`, `script-src 'self'`, and `connect-src 'self'` plus loopback `ws:`. There
+  are no third-party origins, fonts are bundled, and the referrer policy is `no-referrer`.
+  Telemetry and API payloads carry fingerprints only (I-10). A frontend test asserts that the
+  captured demo telemetry contains no demo secret value.
+- **WebSocket runtime.** uvicorn needs a WebSocket library for `/ws/telemetry`. Without one it
+  answers every upgrade with 404, and `TestClient` (which bypasses uvicorn) cannot notice.
+  `websockets` is therefore a runtime dependency. `tests/integration/test_serve_real.py` serves
+  over a real socket, then checks the static UI, the bearer check, the backlog stream, and the
+  refused foreign `Origin` (HTTP 403 on upgrade).
+- **Live stream semantics in the client.** `TelemetryLink` dedupes frames by `event_id`, delivers
+  them in 60 ms batches, and reconnects with backoff (0.5, 1, 2, 4, then 8 s). After a reconnect,
+  the server's replayed history is deduplicated, and the REST state is re-read once to cover the
+  gap. Close codes `4401` and `4403` are final. The client ignores unknown frames and payloads it
+  cannot summarize (§12 additive versioning).
+- **Derived views (no new server state).**
+  - *Attempts.* A denied or aborted step has no node (§7). The UI groups events by
+    `(run_id, branch, step_seq, ordinal)` and draws a blocked dead-end stub from the checkpoint at
+    `step_seq - 1` on that branch. The stub is never presented as a checkpoint.
+  - *Committed.* The baseline and its ancestors.
+  - *Partial commit.* The newest `commit.*` event of a branch is `commit.partial`. This shows a
+    Recover action in the top bar and a warning in the commit flight check.
+- **Layouts.** One Dagre layout model serves both stage engines. The 2D graph is top-to-bottom,
+  with branches as columns. The 3D vault is left-to-right, with forks lifted one level per lane.
+  The 3D vault is lazy-loaded, falls back to a notice when WebGL is unavailable, and disposes
+  every geometry, material, and texture it allocates (asserted in tests).
+- **Offline demo.** `examples/cockpit_demo.py` builds a three-branch billing incident: a careful
+  fork with staged POSTs, and an aggressive fork whose cleanup script the canary blocks. It then
+  serves the Cockpit while a scripted agent keeps working and waits on a `require_approval`
+  deploy. `python examples/cockpit_demo.py` (after `cd cockpit && npm ci && npm run build`).
+

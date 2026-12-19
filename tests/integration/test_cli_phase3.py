@@ -81,6 +81,26 @@ def test_serve_wires_state_and_runs_uvicorn(proj: Path, monkeypatch: pytest.Monk
     assert len(out.split("bearer token: ")[1].strip()) == 32
 
 
+def test_serve_prints_a_tokenized_cockpit_url_when_the_build_exists(
+    proj: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(launch.uvicorn, "run", lambda *a, **k: None)
+    dist = tmp_path / "dist"
+    args = ("serve", "--port", "9002", "--token", "tok/1", "--project", str(proj))
+    code, out = cli(*args, "--static-dir", str(dist))
+    assert code == 0, out
+    assert "Cockpit UI not built" in out
+    dist.mkdir()
+    code, out = cli(*args, "--static-dir", str(dist))
+    assert code == 0, out
+    assert "Cockpit: http://127.0.0.1:9002/#token=tok%2F1" in out
+
+
+def test_cockpit_url_keeps_the_token_in_the_fragment() -> None:
+    assert launch.cockpit_url("::1", 8765, "abc") == "http://[::1]:8765/#token=abc"
+    assert launch.cockpit_url("localhost", 1, "a b") == "http://localhost:1/#token=a%20b"
+
+
 @pytest.mark.parametrize("host", ["0.0.0.0", "example.com", "10.0.0.5"])  # noqa: S104
 def test_serve_refuses_non_loopback_hosts(proj: Path, host: str) -> None:
     code, out = cli("serve", "--host", host, "--project", str(proj))

@@ -1,0 +1,246 @@
+@import "tailwindcss";
+@import "./tokens.css";
+
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-panel: var(--bg-panel);
+  --color-elevated: var(--bg-elevated);
+  --color-hover: var(--bg-hover);
+  --color-line: var(--border-subtle);
+  --color-line-strong: var(--border-strong);
+  --color-tick: var(--line-tick);
+  --color-fg: var(--text-primary);
+  --color-fg-2: var(--text-secondary);
+  --color-fg-3: var(--text-muted);
+  --color-signal: var(--accent-signal);
+  --color-commit: var(--semantic-commit);
+  --color-staged: var(--semantic-staged);
+  --color-branch: var(--semantic-branch);
+  --color-signal-tint: var(--signal-tint);
+  --color-commit-tint: var(--commit-tint);
+  --color-staged-tint: var(--staged-tint);
+  --color-branch-tint: var(--branch-tint);
+  --font-sans: var(--font-ui);
+  --font-mono: var(--font-code);
+  --radius-xs: var(--radius-1);
+  --radius-sm: var(--radius-2);
+  --radius-md: var(--radius-3);
+  --text-2xs: 10.5px;
+  --text-2xs--line-height: 14px;
+  --text-xs: 11.5px;
+  --text-xs--line-height: 16px;
+  --text-sm: 12.5px;
+  --text-sm--line-height: 18px;
+  --text-base: 13.5px;
+  --text-base--line-height: 20px;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    margin: 0;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-ui);
+    font-size: 13.5px;
+    line-height: 20px;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow: hidden;
+  }
+  ::selection {
+    background: color-mix(in srgb, var(--semantic-branch) 35%, transparent);
+  }
+  :focus-visible {
+    outline: 1px solid var(--text-primary);
+    outline-offset: 1px;
+  }
+  button {
+    cursor: default;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+}
+
+@utility tnum {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1, "zero" 1;
+}
+
+@utility dot-matrix {
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+@layer components {
+  /* Machined control: 1px border, 3px corner, no shadow. */
+  .ctl {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-2);
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: background-color 120ms, border-color 120ms, color 120ms;
+  }
+  .ctl:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
+  .ctl:disabled {
+    color: var(--text-muted);
+    opacity: 0.6;
+  }
+  .ctl-primary {
+    background: var(--text-primary);
+    border-color: var(--text-primary);
+    color: var(--bg-canvas);
+  }
+  .ctl-primary:hover:not(:disabled) {
+    background: #ffffff;
+    border-color: #ffffff;
+  }
+  .ctl-danger {
+    border-color: color-mix(in srgb, var(--accent-signal) 55%, transparent);
+    color: var(--accent-signal);
+  }
+  .ctl-danger:hover:not(:disabled) {
+    background: var(--signal-tint);
+    border-color: var(--accent-signal);
+  }
+  .ctl-icon {
+    width: 28px;
+    padding: 0;
+    justify-content: center;
+  }
+  .kbd {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 5px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-1);
+    color: var(--text-secondary);
+    font-family: var(--font-code);
+    font-size: 10.5px;
+    line-height: 1;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 18px;
+    padding: 0 5px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-1);
+    font-family: var(--font-code);
+    font-size: 10.5px;
+    line-height: 1;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .label {
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    line-height: 16px;
+  }
+  .panel-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .input {
+    height: 30px;
+    width: 100%;
+    padding: 0 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-2);
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-code);
+    font-size: 12.5px;
+  }
+  .input:focus {
+    outline: none;
+    border-color: var(--text-secondary);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
+
+/* ------------------------------------------------------------------ React Flow, machined */
+.fv-flow {
+  --xy-background-color: var(--bg-canvas);
+  --xy-edge-stroke: var(--border-strong);
+  --xy-minimap-background-color: var(--bg-panel);
+  --xy-minimap-mask-background-color: rgb(8 9 11 / 0.72);
+  --xy-minimap-mask-stroke-color: var(--border-strong);
+  --xy-minimap-mask-stroke-width: 1;
+  --xy-controls-button-background-color: var(--bg-panel);
+  --xy-controls-button-background-color-hover: var(--bg-hover);
+  --xy-controls-button-color: var(--text-secondary);
+  --xy-controls-button-color-hover: var(--text-primary);
+  --xy-controls-button-border-color: var(--border-subtle);
+  --xy-controls-box-shadow: none;
+}
+.fv-flow .react-flow__minimap {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-2);
+  overflow: hidden;
+}
+.fv-flow .react-flow__controls {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-2);
+  overflow: hidden;
+}
+.fv-flow .react-flow__controls-button svg {
+  max-width: 11px;
+  max-height: 11px;
+}
+.fv-flow .react-flow__node {
+  cursor: default;
+}
+.fv-flow .react-flow__node:focus-visible {
+  outline: 1px solid var(--text-primary);
+  outline-offset: 4px;
+  border-radius: var(--radius-2);
+}
+
+/* ------------------------------------------------------------------ motion that means something */
+@keyframes fv-blink {
+  from { opacity: 1; transform: scale(2.2); }
+  to { opacity: 0; transform: scale(1); }
+}
+.fv-blink {
+  animation: fv-blink 700ms ease-out 1;
+  opacity: 0;
+}
+@keyframes fv-arrive {
+  from { border-color: var(--semantic-branch); box-shadow: 0 0 0 3px color-mix(in srgb, var(--semantic-branch) 25%, transparent); }
+  to { border-color: var(--border-subtle); box-shadow: 0 0 0 0 transparent; }
+}
+.fv-arrive {
+  animation: fv-arrive 1600ms ease-out 1;
+}
