@@ -3,7 +3,7 @@ import { GitFork, Lock, ShieldBan } from "lucide-react";
 import { memo } from "react";
 import type { GraphNode } from "../../lib/graph";
 import { TONE_COLOR, TONE_LABEL } from "../../lib/tones";
-import { shortHash } from "../../lib/format";
+import { fmtCount, shortHash } from "../../lib/format";
 import { laneColor } from "../../lib/lanes";
 import { ActionIcon } from "../icons";
 
@@ -38,11 +38,19 @@ function RoleTag({ role }: { role: "A" | "B" | null }) {
   return <span className="absolute -right-2 -top-2 flex h-4 w-4 items-center justify-center rounded-xs bg-fg font-mono text-2xs font-semibold text-canvas">{role}</span>;
 }
 
-function Delta({ label, n }: { label: string; n: number }) {
+const SURFACE = {
+  FS: { color: "var(--semantic-branch)", tint: "var(--branch-tint)" },
+  DB: { color: "var(--surface-db)", tint: "var(--db-tint)" },
+  HTTP: { color: "var(--semantic-staged)", tint: "var(--staged-tint)" },
+} as const;
+
+function Delta({ label, n }: { label: keyof typeof SURFACE; n: number }) {
   if (n <= 0) return null;
+  const c = SURFACE[label];
   return (
-    <span className="badge h-4 px-1">
-      <span className="text-fg-3">{label}</span>
+    <span className="badge h-4 gap-1 border-transparent px-1.5" style={{ background: c.tint }}>
+      <span className="h-1 w-1 rounded-full" style={{ background: c.color, boxShadow: `0 0 6px ${c.color}` }} aria-hidden="true" />
+      <span style={{ color: c.color }}>{label}</span>
       <span className="text-fg">{n}</span>
     </span>
   );
@@ -55,14 +63,19 @@ function CheckpointCardImpl({ data }: NodeProps<CheckpointNodeT>) {
   const color = TONE_COLOR[g.tone];
   const alerts = s.alerts.critical + s.alerts.warn;
   const isRoot = s.kind === "root";
+  const tokens = s.usage.input_tokens + s.usage.output_tokens;
   return (
     <div
-      className={`group relative h-full w-full rounded-sm border bg-panel ${recent ? "fv-arrive" : ""} ${selected ? "border-fg/70" : "border-line hover:border-line-strong"}`}
+      className={`group relative h-full w-full rounded-md border transition-[border-color,box-shadow,transform] duration-200 ${recent ? "fv-arrive" : ""} ${selected ? "border-fg/60" : "border-line hover:-translate-y-px hover:border-line-strong"}`}
+      style={{
+        background: "var(--card-bg)",
+        boxShadow: selected ? "var(--glow-select)" : `inset 0 1px 0 rgb(255 255 255 / 0.04), 0 10px 24px -14px rgb(0 0 0 / 0.9), 0 0 26px -16px ${color}`,
+      }}
       aria-label={`Checkpoint ${shortHash(s.node_id)}, step ${s.seq}, ${TONE_LABEL[g.tone]}`}
     >
       <Handle type="target" position={Position.Top} style={hidden} isConnectable={false} />
       <Handle type="source" position={Position.Bottom} style={hidden} isConnectable={false} />
-      <span className="absolute inset-y-0 left-0 w-[2px] rounded-l-sm" style={{ background: color }} aria-hidden="true" />
+      <span className="absolute inset-y-1.5 left-0 w-[3px] rounded-r-full" style={{ background: color, boxShadow: `0 0 10px ${color}` }} aria-hidden="true" />
       {g.laneStart && g.heads.length === 0 && (
         <div className="absolute -top-[19px] left-0 flex h-4 items-center gap-1 font-mono text-2xs leading-none" style={{ color: laneColor(g.lane) }}>
           <GitFork size={10} strokeWidth={1.5} aria-hidden="true" />
@@ -112,6 +125,11 @@ function CheckpointCardImpl({ data }: NodeProps<CheckpointNodeT>) {
             <Delta label="FS" n={s.fs_changes} />
             <Delta label="DB" n={s.db_changes} />
             <Delta label="HTTP" n={s.intents_added} />
+            {tokens > 0 && (
+              <span className="badge h-4 border-transparent bg-elevated px-1.5 text-fg-2" title="model tokens this step">
+                {fmtCount(tokens)} tok
+              </span>
+            )}
             {alerts > 0 && (
               <span className="ml-auto flex items-center gap-0.5 font-mono text-2xs" style={{ color: s.alerts.critical ? "var(--accent-signal)" : "var(--semantic-staged)" }} title={`${s.alerts.critical} critical, ${s.alerts.warn} warn`}>
                 {s.alerts.critical > 0 && <ShieldBan size={11} strokeWidth={1.5} aria-hidden="true" />}
@@ -133,8 +151,8 @@ function AttemptCardImpl({ data }: NodeProps<AttemptNodeT>) {
   if (!a) return null;
   return (
     <div
-      className="relative flex h-full w-full flex-col justify-center gap-0.5 rounded-sm border border-dashed bg-signal-tint px-2.5"
-      style={{ borderColor: "var(--accent-signal)" }}
+      className="hazard relative flex h-full w-full flex-col justify-center gap-0.5 overflow-visible rounded-md border px-2.5"
+      style={{ borderColor: "color-mix(in srgb, var(--accent-signal) 70%, transparent)", boxShadow: "var(--glow-signal)" }}
       aria-label={`Blocked attempt ${a.code} on ${a.branch}`}
     >
       <Handle type="target" position={Position.Top} style={hidden} isConnectable={false} />

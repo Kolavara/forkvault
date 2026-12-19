@@ -66,7 +66,13 @@ function Flow({ graph }: { graph: GraphModel }) {
         type: "pulse",
         selectable: false,
         focusable: false,
-        data: { color: EDGE_COLOR[e.tone], dashed: e.kind === "attempt", pulse: !reduce && e.target in recent, emphasis: e.target in recent },
+        data: {
+          color: EDGE_COLOR[e.tone],
+          dashed: e.kind === "attempt",
+          pulse: !reduce && e.target in recent,
+          emphasis: e.target in recent,
+          flowing: !reduce && e.tone !== "committed" && e.kind === "lineage",
+        },
       })),
     [graph, recent, reduce],
   );
@@ -77,7 +83,8 @@ function Flow({ graph }: { graph: GraphModel }) {
         fit: () => void flow.fitView({ padding: 0.15, duration: reduce ? 0 : 280, maxZoom: 1.1 }),
         focus: (id) => {
           const g = graph.byId.get(id);
-          if (g) void flow.setCenter(g.x, g.y, { zoom: Math.max(flow.getZoom(), 0.85), duration: reduce ? 0 : 260 });
+          // A zero-sized frame (hidden or collapsed stage) would produce a NaN viewport.
+          if (g && frame.current?.clientWidth) void flow.setCenter(g.x, g.y, { zoom: Math.max(flow.getZoom(), 0.85), duration: reduce ? 0 : 260 });
         },
       }),
     [flow, graph, reduce],
@@ -125,8 +132,8 @@ function Flow({ graph }: { graph: GraphModel }) {
       fitViewOptions={{ padding: 0.15 }}
       zoomOnDoubleClick={false}
     >
-      <Background variant={BackgroundVariant.Dots} gap={16} size={1} color="var(--grid-dot)" bgColor="var(--bg-canvas)" />
-      <MiniMap pannable zoomable nodeColor={minimapColor} nodeStrokeWidth={0} nodeBorderRadius={2} maskColor="rgb(8 9 11 / 0.72)" ariaLabel="DAG overview" style={{ width: 168, height: 92 }} />
+      <Background variant={BackgroundVariant.Dots} gap={16} size={1} color="var(--grid-dot)" bgColor="transparent" />
+      <MiniMap pannable zoomable nodeColor={minimapColor} nodeStrokeWidth={0} nodeBorderRadius={2} maskColor="rgb(6 7 10 / 0.7)" ariaLabel="DAG overview" style={{ width: 168, height: 92 }} />
       <Controls showInteractive={false} position="bottom-left" />
     </ReactFlow>
     </div>

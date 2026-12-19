@@ -17,10 +17,11 @@ export function TopBar() {
     : `Select an earlier checkpoint on ${a.branch?.name ?? "the target branch"} to roll back to it`;
 
   return (
-    <header className="flex h-12 shrink-0 items-center gap-3.5 border-b border-line bg-panel pl-3 pr-2">
+    <header className="relative z-20 flex h-[52px] shrink-0 items-center gap-3.5 border-b border-line bg-panel/90 pl-3 pr-2 backdrop-blur-md">
+      <span className="pointer-events-none absolute inset-x-0 bottom-[-1px] h-px" style={{ background: "linear-gradient(90deg, transparent, color-mix(in srgb, var(--brand-b) 45%, transparent) 30%, color-mix(in srgb, var(--brand-a) 35%, transparent) 70%, transparent)" }} aria-hidden="true" />
       <div className="flex shrink-0 items-center gap-2.5">
-        <Mark />
-        <span className="text-[13.5px] font-semibold tracking-[-0.01em]">ForkVault</span>
+        <Mark size={22} />
+        <span className="text-brand text-[14px] font-semibold tracking-[-0.015em]">ForkVault</span>
         {project && (
           <span className="hidden max-w-[160px] truncate border-l border-line pl-2.5 font-mono text-xs text-fg-2 min-[1440px]:inline" title={`project ${project}`}>
             {project}

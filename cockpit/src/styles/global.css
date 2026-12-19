@@ -20,6 +20,10 @@
   --color-commit-tint: var(--commit-tint);
   --color-staged-tint: var(--staged-tint);
   --color-branch-tint: var(--branch-tint);
+  --color-db: var(--surface-db);
+  --color-db-tint: var(--db-tint);
+  --color-brand-a: var(--brand-a);
+  --color-brand-b: var(--brand-b);
   --font-sans: var(--font-ui);
   --font-mono: var(--font-code);
   --radius-xs: var(--radius-1);
@@ -79,8 +83,38 @@
   background-size: 16px 16px;
 }
 
+/* Glass panel: translucent over the stage light, 1px top highlight, blurred backdrop. */
+@utility glass {
+  background: var(--glass-bg);
+  box-shadow: var(--glass-edge);
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+}
+
+/* Ambient stage light: two faint pools of semantic color (branch, commit) under the canvas. */
+@utility aurora {
+  background:
+    radial-gradient(60% 50% at 18% 0%, color-mix(in srgb, var(--semantic-branch) 9%, transparent), transparent 70%),
+    radial-gradient(45% 40% at 92% 100%, color-mix(in srgb, var(--semantic-commit) 6%, transparent), transparent 70%),
+    radial-gradient(40% 35% at 70% 10%, color-mix(in srgb, var(--surface-db) 5%, transparent), transparent 70%);
+}
+
+/* Hazard: diagonal signal stripes for blocked attempts (the only striped surface). */
+@utility hazard {
+  background:
+    repeating-linear-gradient(-45deg, color-mix(in srgb, var(--accent-signal) 9%, transparent) 0 6px, transparent 6px 12px),
+    linear-gradient(180deg, color-mix(in srgb, var(--accent-signal) 8%, #120a0a), #0d0a0b);
+}
+
+@utility text-brand {
+  background: linear-gradient(90deg, var(--text-primary) 0%, var(--text-primary) 55%, var(--brand-b) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
 @layer components {
-  /* Machined control: 1px border, 3px corner, no shadow. */
+  /* Machined control: 1px border, soft corner, a 1px top highlight. */
   .ctl {
     display: inline-flex;
     align-items: center;
@@ -89,12 +123,16 @@
     padding: 0 10px;
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-2);
-    background: var(--bg-panel);
+    background: linear-gradient(180deg, #131722, #0e1118);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.04);
     color: var(--text-primary);
     font-size: 12.5px;
     font-weight: 500;
     white-space: nowrap;
-    transition: background-color 120ms, border-color 120ms, color 120ms;
+    transition: background-color 140ms, border-color 140ms, color 140ms, box-shadow 160ms, transform 120ms;
+  }
+  .ctl:active:not(:disabled) {
+    transform: translateY(0.5px);
   }
   .ctl:hover:not(:disabled) {
     background: var(--bg-hover);
@@ -105,13 +143,20 @@
     opacity: 0.6;
   }
   .ctl-primary {
-    background: var(--text-primary);
-    border-color: var(--text-primary);
+    background: linear-gradient(180deg, #ffffff, #dfe3ea);
+    border-color: #ffffff;
     color: var(--bg-canvas);
+    box-shadow: inset 0 -1px 0 rgb(0 0 0 / 0.12), 0 6px 18px -8px rgb(255 255 255 / 0.35);
   }
   .ctl-primary:hover:not(:disabled) {
     background: #ffffff;
     border-color: #ffffff;
+    box-shadow: inset 0 -1px 0 rgb(0 0 0 / 0.12), 0 8px 26px -8px rgb(255 255 255 / 0.5);
+  }
+  .ctl-primary:disabled {
+    background: var(--bg-elevated);
+    border-color: var(--border-subtle);
+    box-shadow: none;
   }
   .ctl-danger {
     border-color: color-mix(in srgb, var(--accent-signal) 55%, transparent);
@@ -120,6 +165,7 @@
   .ctl-danger:hover:not(:disabled) {
     background: var(--signal-tint);
     border-color: var(--accent-signal);
+    box-shadow: var(--glow-signal);
   }
   .ctl-icon {
     width: 28px;
@@ -192,7 +238,7 @@
 
 /* ------------------------------------------------------------------ React Flow, machined */
 .fv-flow {
-  --xy-background-color: var(--bg-canvas);
+  --xy-background-color: transparent;
   --xy-edge-stroke: var(--border-strong);
   --xy-minimap-background-color: var(--bg-panel);
   --xy-minimap-mask-background-color: rgb(8 9 11 / 0.72);
@@ -207,13 +253,16 @@
 }
 .fv-flow .react-flow__minimap {
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-2);
+  border-radius: var(--radius-3);
   overflow: hidden;
+  box-shadow: var(--shadow-float);
+  background: rgb(12 14 19 / 0.85);
 }
 .fv-flow .react-flow__controls {
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-2);
+  border-radius: var(--radius-3);
   overflow: hidden;
+  box-shadow: var(--shadow-float);
 }
 .fv-flow .react-flow__controls-button svg {
   max-width: 11px;
@@ -238,9 +287,39 @@
   opacity: 0;
 }
 @keyframes fv-arrive {
-  from { border-color: var(--semantic-branch); box-shadow: 0 0 0 3px color-mix(in srgb, var(--semantic-branch) 25%, transparent); }
-  to { border-color: var(--border-subtle); box-shadow: 0 0 0 0 transparent; }
+  from { border-color: var(--semantic-branch); box-shadow: 0 0 0 3px color-mix(in srgb, var(--semantic-branch) 25%, transparent), var(--glow-branch); transform: translateY(-4px); }
+  to { border-color: var(--border-subtle); box-shadow: 0 0 0 0 transparent; transform: none; }
 }
 .fv-arrive {
   animation: fv-arrive 1600ms ease-out 1;
+}
+
+/* Uncommitted lineage flows: dashes travel toward the newest checkpoint (the agent is working). */
+@keyframes fv-flow {
+  to { stroke-dashoffset: -20; }
+}
+.fv-flowing {
+  animation: fv-flow 1.2s linear infinite;
+}
+@keyframes fv-breathe {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+.fv-breathe {
+  animation: fv-breathe 2.4s ease-in-out infinite;
+}
+@keyframes fv-scan {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+.fv-scan {
+  animation: fv-scan 3.2s ease-in-out infinite;
+}
+@keyframes fv-pop {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.18); }
+  100% { transform: scale(1); }
+}
+.fv-pop {
+  animation: fv-pop 420ms cubic-bezier(0.2, 0.9, 0.3, 1.4) 1;
 }

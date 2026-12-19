@@ -11,8 +11,8 @@ export function LinkIndicator() {
   return (
     <div className="flex items-center gap-2 text-xs text-fg-2" role="status" aria-live="polite" title={`${count} events received`}>
       <span className="relative inline-flex h-2 w-2" aria-hidden="true">
-        <span key={lastEventAt ?? 0} className="fv-blink absolute inset-0" style={{ background: color }} />
-        <span className="absolute inset-0 opacity-70" style={{ background: color }} />
+        <span key={lastEventAt ?? 0} className="fv-blink absolute inset-0 rounded-full" style={{ background: color }} />
+        <span className="absolute inset-0 rounded-full" style={{ background: color, boxShadow: `0 0 8px ${color}` }} />
       </span>
       {LABEL[link]}
     </div>

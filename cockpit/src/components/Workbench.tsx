@@ -36,7 +36,8 @@ export function Workbench() {
     <div className="flex h-full min-w-[1180px] flex-col">
       <TopBar />
       <main className="flex min-h-0 flex-1">
-        <div className="dot-matrix relative min-w-0 flex-1">
+        <div className="relative min-w-0 flex-1 bg-canvas">
+          <div className="aurora pointer-events-none absolute inset-0" aria-hidden="true" />
           <Stage />
         </div>
         <Splitter

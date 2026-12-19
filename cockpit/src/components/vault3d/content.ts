@@ -1,6 +1,7 @@
 // Pure scene-content builder for the 3D vault: no renderer, no DOM, so it is testable in jsdom.
 // Everything it allocates is tracked in `disposables` and freed by `disposeContent`.
 import {
+  AdditiveBlending,
   BoxGeometry,
   CanvasTexture,
   CubicBezierCurve3,
@@ -11,6 +12,7 @@ import {
   Mesh,
   MeshBasicMaterial,
   MeshPhysicalMaterial,
+  PlaneGeometry,
   SRGBColorSpace,
   Sprite,
   SpriteMaterial,
@@ -104,6 +106,25 @@ function labelTexture(text: string, color: string): CanvasTexture | null {
   return texture;
 }
 
+/** A soft radial falloff, tinted per tone by the material: the light pool under each block. */
+function glowTexture(): CanvasTexture | null {
+  if (typeof document === "undefined") return null;
+  const canvas = document.createElement("canvas");
+  const ctx = context2d(canvas);
+  if (!ctx) return null;
+  canvas.width = 128;
+  canvas.height = 128;
+  const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0, "rgba(255,255,255,0.9)");
+  g.addColorStop(0.35, "rgba(255,255,255,0.32)");
+  g.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
+  const texture = new CanvasTexture(canvas);
+  texture.colorSpace = SRGBColorSpace;
+  return texture;
+}
+
 /** Crisp outline of a box (the temporary solid is freed immediately). */
 export function boxEdges(w: number, h: number, d: number): EdgesGeometry {
   const box = new BoxGeometry(w, h, d);
@@ -130,8 +151,23 @@ export function buildContent(graph: GraphModel): Content {
   const rootEdgeGeo = track(boxEdges(BLOCK.w * 0.704, BLOCK.h * 0.804, BLOCK.d * 0.804));
   const cageGeo = track(boxEdges(BLOCK.w * 1.28, BLOCK.h * 2.2, BLOCK.d * 1.5));
   const stripGeo = track(new BoxGeometry(BLOCK.w * 0.92, 0.035, 0.05));
-  const obsidian = track(new MeshPhysicalMaterial({ color: COLORS.obsidian, metalness: 0.35, roughness: 0.32, clearcoat: 0.7, clearcoatRoughness: 0.2 }));
+  const railGeo = track(new BoxGeometry(0.06, 0.04, BLOCK.d * 0.78));
+  // Obsidian with a faint inner light in the checkpoint's tone (well under the bloom threshold).
+  const obsidians = new Map<number, MeshPhysicalMaterial>();
+  const obsidianFor = (hex: number) =>
+    obsidians.get(hex) ??
+    obsidians
+      .set(hex, track(new MeshPhysicalMaterial({ color: COLORS.obsidian, emissive: hex, emissiveIntensity: 0.07, metalness: 0.35, roughness: 0.3, clearcoat: 0.8, clearcoatRoughness: 0.18 })))
+      .get(hex)!;
   const ghost = track(new MeshBasicMaterial({ color: COLORS.signal, transparent: true, opacity: 0.12, depthWrite: false }));
+  const glowTex = glowTexture();
+  if (glowTex) track(glowTex);
+  const glowGeo = track(new PlaneGeometry(BLOCK.w * 2.1, BLOCK.d * 2.8));
+  glowGeo.rotateX(-Math.PI / 2);
+  const glowMats = new Map<number, MeshBasicMaterial>();
+  const glowMat = (hex: number) =>
+    glowMats.get(hex) ??
+    glowMats.set(hex, track(new MeshBasicMaterial({ color: hex, map: glowTex, transparent: true, opacity: 0.8, blending: AdditiveBlending, depthWrite: false }))).get(hex)!;
   const lineMats = new Map<number, LineBasicMaterial>();
   const lineMat = (hex: number) => lineMats.get(hex) ?? lineMats.set(hex, track(new LineBasicMaterial({ color: hex }))).get(hex)!;
   const stripMats = new Map<number, MeshBasicMaterial>();
@@ -146,12 +182,19 @@ export function buildContent(graph: GraphModel): Content {
     max.max(pos);
     const isRoot = n.summary?.kind === "root";
     const hex = TONE_HEX[n.tone];
-    const block = new Mesh(n.kind === "attempt" ? blockGeo : isRoot ? rootGeo : blockGeo, n.kind === "attempt" ? ghost : obsidian);
+    const block = new Mesh(n.kind === "attempt" ? blockGeo : isRoot ? rootGeo : blockGeo, n.kind === "attempt" ? ghost : obsidianFor(hex));
     block.position.copy(pos);
     block.name = n.id;
     pickables.push(block);
     idOf.set(block, n.id);
     group.add(block);
+
+    if (glowTex) {
+      const pool = new Mesh(glowGeo, glowMat(hex));
+      pool.position.set(pos.x, 0.012, pos.z);
+      pool.raycast = () => undefined;
+      group.add(pool);
+    }
 
     const outline = new LineSegments(isRoot ? rootEdgeGeo : edgeGeo, lineMat(hex));
     outline.position.copy(pos);
@@ -169,7 +212,10 @@ export function buildContent(graph: GraphModel): Content {
       const strip = new Mesh(stripGeo, stripMat(hex));
       strip.position.set(pos.x, pos.y + BLOCK.h / 2 + 0.02, pos.z + BLOCK.d / 2 - 0.06);
       strip.raycast = () => undefined;
-      group.add(strip);
+      const rail = new Mesh(railGeo, stripMat(hex));
+      rail.position.set(pos.x - BLOCK.w / 2 + 0.12, pos.y + BLOCK.h / 2 + 0.02, pos.z);
+      rail.raycast = () => undefined;
+      group.add(strip, rail);
     }
 
     n.heads.forEach((head, i) => {
@@ -205,7 +251,7 @@ export function buildContent(graph: GraphModel): Content {
     );
     const halo = new Mesh(
       track(new TubeGeometry(curve, 40, 0.09, 8, false)),
-      track(new MeshBasicMaterial({ color, transparent: true, opacity: 0.1, depthWrite: false })),
+      track(new MeshBasicMaterial({ color, transparent: true, opacity: 0.14, depthWrite: false })),
     );
     core.raycast = () => undefined;
     halo.raycast = () => undefined;

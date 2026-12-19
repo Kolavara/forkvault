@@ -10,6 +10,8 @@ import { PanelError, PanelLoading } from "../ErrorBoundary";
 import { ErrorBoundary } from "../ErrorBoundary";
 import { ICON } from "../../lib/icon";
 import { DagCanvas } from "./DagCanvas";
+import { SafetyHud } from "./SafetyHud";
+import { TimeScrubber } from "./TimeScrubber";
 
 const Vault3D = lazy(() => import("../vault3d/Vault3D"));
 
@@ -83,7 +85,7 @@ export function Stage() {
   return (
     <section className="relative flex h-full min-w-0 flex-col" aria-label="DAG stage">
       {/* Toolbar and approvals live in the flow: the canvas shrinks rather than hiding checkpoints. */}
-      <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2">
+      <div className="relative z-10 flex shrink-0 items-center gap-2 border-b border-line bg-panel/70 px-3 py-2 backdrop-blur-md">
         <ViewSwitch />
         <CompareControl />
         <button type="button" className="ctl ctl-icon" onClick={() => stage().fit()} aria-label="Fit view" title="Fit view (F)">
@@ -92,14 +94,15 @@ export function Stage() {
         <ul className="ml-auto hidden items-center gap-3 px-1 min-[1360px]:flex" aria-label="Legend">
           {LEGEND.map((l) => (
             <li key={l.label} className="flex items-center gap-1.5 text-2xs text-fg-2">
-              <span className="h-2 w-[3px]" style={{ background: l.color }} aria-hidden="true" />
+              <span className="h-1.5 w-1.5 rounded-full" style={{ background: l.color, boxShadow: `0 0 6px ${l.color}` }} aria-hidden="true" />
               {l.label}
             </li>
           ))}
         </ul>
       </div>
       <ApprovalBar />
-      <div className="min-h-0 flex-1">
+      <div className="relative min-h-0 flex-1">
+        {graph && <SafetyHud />}
         {loadError && !graph ? (
           <div className="flex h-full items-center justify-center">
             <PanelError error={loadError} />
@@ -116,6 +119,7 @@ export function Stage() {
           </ErrorBoundary>
         )}
       </div>
+      {graph && <TimeScrubber graph={graph} />}
     </section>
   );
 }

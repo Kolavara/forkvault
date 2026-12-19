@@ -1,33 +1,50 @@
-/* ForkVault Cockpit design tokens (DESIGN.md §3). Color is a signal, never decoration. */
+/* ForkVault Cockpit design tokens (DESIGN.md §3). v2 "Vault Noir": deep glass, light as signal. */
 :root {
-  --bg-canvas: #08090b;
-  --bg-panel: #0e1014;
-  --bg-elevated: #151820;
-  --bg-hover: #1a1e27;
-  --grid-dot: #151820;
+  --bg-canvas: #06070a;
+  --bg-panel: #0c0e13;
+  --bg-elevated: #141822;
+  --bg-hover: #1a1f2b;
+  --grid-dot: #161a24;
 
-  --border-subtle: #1f242e;
-  --border-strong: #323948;
+  --border-subtle: #1c212c;
+  --border-strong: #2e3546;
   --line-tick: #525b6c; /* non-text marks only: 2.8:1 on panels */
 
-  --text-primary: #f0f2f5;
-  --text-secondary: #8a93a5;
-  --text-muted: #737c8f; /* 4.5:1 on --bg-panel */
+  --text-primary: #f2f4f8;
+  --text-secondary: #8d96a8;
+  --text-muted: #747d90; /* 4.5:1 on --bg-panel */
 
   --accent-signal: #ff4d2e; /* danger only */
   --semantic-commit: #1fbf75;
   --semantic-staged: #e5a93c;
   --semantic-branch: #4c9aff;
+  --surface-db: #a98bff; /* the database surface chip (FS uses branch blue, HTTP staged amber) */
 
   --signal-tint: color-mix(in srgb, var(--accent-signal) 10%, transparent);
   --commit-tint: color-mix(in srgb, var(--semantic-commit) 10%, transparent);
   --staged-tint: color-mix(in srgb, var(--semantic-staged) 10%, transparent);
   --branch-tint: color-mix(in srgb, var(--semantic-branch) 12%, transparent);
+  --db-tint: color-mix(in srgb, var(--surface-db) 12%, transparent);
 
-  --radius-1: 2px;
-  --radius-2: 3px;
-  --radius-3: 4px;
-  --shadow-float: 0 12px 32px -12px rgb(0 0 0 / 0.7), 0 0 0 1px var(--border-strong);
+  /* Light is a signal too: glows only ever take a semantic color. */
+  --glow-signal: 0 0 0 1px color-mix(in srgb, var(--accent-signal) 45%, transparent), 0 0 24px -4px color-mix(in srgb, var(--accent-signal) 55%, transparent);
+  --glow-commit: 0 0 18px -6px color-mix(in srgb, var(--semantic-commit) 70%, transparent);
+  --glow-branch: 0 0 22px -6px color-mix(in srgb, var(--semantic-branch) 70%, transparent);
+  --glow-select: 0 0 0 1px color-mix(in srgb, var(--text-primary) 70%, transparent), 0 12px 40px -12px rgb(0 0 0 / 0.9), 0 0 28px -8px color-mix(in srgb, var(--semantic-branch) 60%, transparent);
+
+  /* Glass: a translucent panel over the ambient stage light, with a 1px top highlight. */
+  --glass-bg: linear-gradient(180deg, rgb(20 24 33 / 0.94), rgb(11 13 18 / 0.96));
+  --glass-edge: inset 0 1px 0 rgb(255 255 255 / 0.05), 0 0 0 1px var(--border-subtle);
+  --card-bg: linear-gradient(180deg, #121620 0%, #0d1016 100%);
+
+  /* Brand only (the mark and the wordmark), never a state. */
+  --brand-a: #7c8cff;
+  --brand-b: #4cd6ff;
+
+  --radius-1: 3px;
+  --radius-2: 5px;
+  --radius-3: 8px;
+  --shadow-float: 0 18px 48px -16px rgb(0 0 0 / 0.85), 0 0 0 1px var(--border-strong);
 
   --font-ui: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-code: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;

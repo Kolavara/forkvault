@@ -13,25 +13,33 @@ drift).
 
 1. **Only real data.** No placeholder numbers, no demo stats, no invented fields. If the API does
    not carry a value, the UI does not show one (see §6 for what we derive, and how).
-2. **Color is a signal, never decoration.** Neutral greys carry structure. Four semantic hues
-   carry meaning and nothing else (§3). If everything is fine, the screen is mostly grey.
+2. **Color is a signal, and so is light.** Neutral greys carry structure. Four semantic hues (plus
+   a database-surface violet for chips) carry meaning and nothing else (§3). Glow, light pools,
+   and motion only ever take a semantic color, so a calm vault reads calm and an alert visibly
+   burns. Brand gradients appear on the mark and the wordmark only, never on a state.
 3. **Show the safety story.** The single most important fact on screen is "nothing has touched
-   the live world yet". Staged intents say what the agent *was told* (synthetic status) next to
-   what will *actually* be sent at commit.
-4. **Machined, quiet, dense.** 1px borders, 2–4px corners, no shadows except one for floating
-   layers, tabular figures everywhere numbers change, monospace only for machine strings.
+   the live world yet". The Safety HUD (§7) states it in one line, next to what the vault held
+   back. Staged intents say what the agent *was told* (synthetic status) next to what will
+   *actually* be sent at commit.
+4. **Vault Noir: deep, precise, dense.** (v2, replaces "machined, quiet".) Near-black canvas
+   under faint ambient pools of branch/commit light; glass panels (translucent gradient, 1px top
+   highlight, backdrop blur) for floating layers; 1px borders, 3–8px corners; cards lift on hover
+   and glow softly in their tone. Tabular figures everywhere numbers change, monospace only for
+   machine strings. The density of v1 is kept: decoration never pushes data off-screen.
 5. **Keyboard first.** Every action is reachable from `Ctrl/Cmd+K`; the common ones have keys.
 
 ## 2. Layout (100vh workbench, min 1280×720)
 
 ```
-┌ TopBar 48px ─────────────────────────────────────────────────────────────────────┐
+┌ TopBar 52px ─────────────────────────────────────────────────────────────────────┐
 │ mark  project  [branch ▾]   │   budget meters (spend · steps · tokens · intents)  │  ● live  ⌘K  ⚑2  Fork Rollback Commit │
 ├──────────────────────────────────────────────┬─┬─────────────────────────────────┤
 │ Stage (default 58%)                          │┃│ Inspector (42%, 380–760px)       │
 │  [2D graph | 3D vault]  [Compare]  [Fit]     │┃│  node header (digest, parent…)   │
 │  approval bar (opens in flow when pending)   │┃│  Files · Database · HTTP · Shield│
-│  React Flow DAG  /  Three.js vault (lazy)    │┃│  tab body (scrolls)              │
+│  ┌ Safety HUD (glass, collapsible) ┐         │┃│  tab body (scrolls)              │
+│  React Flow DAG  /  Three.js vault (lazy)    │┃│                                  │
+│  Time travel ◀ ▶ ▷  ●──●──●──◉──○  step n/N  │┃│                                  │
 ├──────────────────────────────────────────────┴─┴─────────────────────────────────┤
 │ Telemetry console (` to toggle; 28px status strip when closed, 240px open)        │
 └───────────────────────────────────────────────────────────────────────────────────┘
@@ -47,16 +55,21 @@ drift).
 
 | Token | Value | Meaning (exclusive) |
 |---|---|---|
-| `--bg-canvas` | `#08090B` | stage background, with a `#151820` dot matrix |
-| `--bg-panel` / `--bg-elevated` | `#0E1014` / `#151820` | panels / raised controls, popovers |
-| `--border-subtle` / `--border-strong` | `#1F242E` / `#323948` | structure / hover, focus-adjacent |
-| `--text-primary` / `--text-secondary` | `#F0F2F5` / `#8A93A5` | content / labels |
-| `--text-muted` | `#737C8F` | tertiary text. The brief's `#525B6C` is 2.8:1 on panels (fails WCAG AA); it is kept as `--line-tick` for non-text marks only |
+| `--bg-canvas` | `#06070A` | stage background, with a `#161A24` dot matrix and the ambient `aurora` pools |
+| `--bg-panel` / `--bg-elevated` | `#0C0E13` / `#141822` | panels / raised controls, popovers |
+| `--border-subtle` / `--border-strong` | `#1C212C` / `#2E3546` | structure / hover, focus-adjacent |
+| `--text-primary` / `--text-secondary` | `#F2F4F8` / `#8D96A8` | content / labels |
+| `--text-muted` | `#747D90` | tertiary text. The brief's `#525B6C` is 2.8:1 on panels (fails WCAG AA); it is kept as `--line-tick` for non-text marks only |
 | `--accent-signal` | `#FF4D2E` | danger only: shield blocks, denials, critical alerts, destructive confirms |
 | `--semantic-commit` | `#1FBF75` | committed (≤ baseline), diff additions, verified |
 | `--semantic-staged` | `#E5A93C` | staged intents, pending approvals, budget > 80% |
-| `--semantic-branch` | `#4C9AFF` | fork rails and branch identity |
+| `--semantic-branch` | `#4C9AFF` | fork rails and branch identity; the FS surface chip |
+| `--surface-db` | `#A98BFF` | the DB surface chip only (FS chips are branch blue, HTTP chips staged amber) |
+| `--brand-a` → `--brand-b` | `#7C8CFF` → `#4CD6FF` | the mark's frame and the wordmark's fade: brand, never state |
 
+Glows (`--glow-*`) and glass (`--glass-bg`, `--glass-edge`) are tokens, so no component picks
+its own light. Blocked attempts use the `hazard` surface (diagonal vermilion stripes), the only
+striped surface in the product.
 **Focus and selection are white, not vermilion.** The brief used vermilion for both "danger"
 and "active focus", which makes a selected node look like an alert. Selection uses a white
 1px ring with corner ticks; vermilion stays unambiguous.
@@ -105,9 +118,27 @@ columns, and the first checkpoint of each fork carries a lane tag. A DAG that fi
 zoom is fitted; a larger one opens on the newest checkpoint (where the agents are working) placed
 low in the frame, so the forks above it stay visible. `F` fits everything. Node card (192×72): status glyph, short hash, step number; action kind and
 target; `FS n / DB n / HTTP n` badges only when non-zero; a lock glyph when committed; alert counts.
-Branch heads carry a branch tag. Blocked attempts are dashed stubs. Edges animate only for 4s
-after a checkpoint lands (honest motion: something just happened). Minimap and zoom controls
+Branch heads carry a branch tag. Blocked attempts are hazard-striped stubs with a vermilion glow.
+Cards carry a glowing tone rail, color-coded surface chips, and a token badge for model steps.
+Edges have a soft glow underlay. A pulse travels an edge for 4s after a checkpoint lands (honest
+motion: something just happened), and uncommitted lineage carries slow drifting dashes toward
+the newer checkpoint (honest motion: this history is still provisional). Committed lineage is
+still. Minimap and zoom controls
 are styled to the instrument. `Shift+Click` picks a compare pair (A then B).
+
+**Safety HUD (v2).** A glass strip over the stage's top-left corner, derived only from data the
+Cockpit already has (`lib/safety.ts`): a posture (`Live world sealed` → no `commit.completed`
+yet; `Commits applied`; `Needs a human` while an approval is pending or the last commit is
+partial; `Integrity alert` on any `integrity.violation`, which outranks everything) and four
+counts: steps blocked (attempt stubs), secrets kept (`secret.detected`), intents held (staged
+intents on uncommitted checkpoints), checkpoints. It collapses to the posture pill
+(remembered in `localStorage`).
+
+**Time travel (v2).** A bar under the canvas shows the target branch from the root to its head
+(`lib/timeline.ts`): one tick per checkpoint in its tone, the selected one ringed, the history up
+to it lit. Click a tick, use ◀ / ▶ (or `K` / `J`), or press ▷ to replay the branch at 0.9s per
+checkpoint: each step selects the checkpoint (the Inspector follows) and flies the camera to it,
+in 2D and 3D alike. Blocked attempts are never ticks: they are not checkpoints.
 
 **3D (lazy chunk, `three` only loads when opened).** The same model with a Dagre `LR` layout,
 mapped onto an X/Z plane, forks lifted one level per lane. The camera opens on an elevated
@@ -115,8 +146,11 @@ off-axis three-quarter view, fitted to the bounding sphere but capped, so a long
 off rather than shrinking to specks. Fog follows the orbit distance, so the subject stays crisp at
 any zoom. Head tags are screen-sized sprites drawn over geometry. Each mount owns a fresh
 `<canvas>` (a context lost on dispose cannot host the next renderer). Rails
-are `TubeGeometry` splines, checkpoints are rounded obsidian blocks (`MeshPhysicalMaterial` with
-an edge wireframe in their status color), blocked attempts are pulsing vermilion wireframe cages.
+are `TubeGeometry` splines with an additive halo, checkpoints are rounded obsidian blocks
+(`MeshPhysicalMaterial` with a faint emissive in their tone, an edge wireframe, a tone strip and
+rail) standing in an additive light pool of their tone; blocked attempts are pulsing vermilion
+wireframe cages. Glow is geometry, not post-processing: an `EffectComposer` bloom pass was tried
+and lifted the floor's blacks in software GL, and additive pools cost nothing extra.
 Pulses travel along edges created in the last few seconds. Raycast hover tooltip, click selects
 (syncs the Inspector), `Shift+Click` compares, `Reset camera` refits. `prefers-reduced-motion`
 disables pulses, damping, and auto-motion and renders on demand only. Unmount disposes every

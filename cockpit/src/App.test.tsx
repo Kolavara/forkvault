@@ -139,4 +139,24 @@ describe("workbench", () => {
     await user.click(screen.getByRole("button", { name: "Open 2D graph" }));
     expect(useCockpit.getState().view).toBe("2d");
   });
+
+  it("shows the safety posture and time-travels along the target branch", async () => {
+    const user = await openWorkbench();
+    const hud = await screen.findByRole("region", { name: "Safety posture" });
+    expect(within(hud).getByText("Needs a human")).toBeInTheDocument(); // the deploy approval waits
+    expect(within(hud).getByText("Blocked")).toBeInTheDocument();
+
+    const scrubber = await screen.findByRole("group", { name: "Time travel on main" });
+    const ticks = within(scrubber).getAllByRole("button", { name: /^Step \d+/ });
+    expect(ticks.length).toBeGreaterThan(1);
+    await user.click(ticks[0]!);
+    const root = useCockpit.getState().selection;
+    expect(root?.kind).toBe("node");
+    await user.click(within(scrubber).getByRole("button", { name: "Next checkpoint" }));
+    expect(useCockpit.getState().selection?.id).not.toBe(root?.id);
+    expect(within(scrubber).getByText(/2\/\d+/)).toBeInTheDocument();
+
+    await user.click(within(hud).getByRole("button", { name: "Collapse safety HUD" }));
+    expect(within(hud).queryByText("Blocked")).not.toBeInTheDocument();
+  });
 });

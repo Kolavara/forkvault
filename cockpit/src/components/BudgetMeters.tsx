@@ -6,7 +6,7 @@ function meterColor(ratio: number | null): string {
   if (ratio === null) return "var(--line-tick)";
   if (ratio >= 1) return "var(--accent-signal)";
   if (ratio >= 0.8) return "var(--semantic-staged)";
-  return "var(--text-secondary)";
+  return "var(--semantic-branch)";
 }
 
 export function BudgetMeters() {
@@ -26,7 +26,7 @@ export function BudgetMeters() {
             </span>
           </div>
           <div
-            className="mt-1 h-[3px] w-full bg-line"
+            className="mt-1 h-[4px] w-full overflow-hidden rounded-full bg-line"
             role="meter"
             aria-label={m.label}
             aria-valuemin={0}
@@ -34,7 +34,14 @@ export function BudgetMeters() {
             aria-valuenow={m.ratio === null ? undefined : Math.round(Math.min(m.ratio, 1) * 100)}
             aria-valuetext={m.detail}
           >
-            <div className="h-full transition-[width] duration-500" style={{ width: `${Math.min(m.ratio ?? 0, 1) * 100}%`, background: meterColor(m.ratio) }} />
+            <div
+              className="h-full rounded-full transition-[width] duration-700 ease-out"
+              style={{
+                width: `${Math.min(m.ratio ?? 0, 1) * 100}%`,
+                background: `linear-gradient(90deg, color-mix(in srgb, ${meterColor(m.ratio)} 35%, transparent), ${meterColor(m.ratio)})`,
+                boxShadow: `0 0 8px ${meterColor(m.ratio)}`,
+              }}
+            />
           </div>
         </div>
       ))}
