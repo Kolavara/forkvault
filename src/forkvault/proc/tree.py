@@ -123,13 +123,12 @@ class ProcessTree:
             self._proc.kill()
 
     def _kill_group(self) -> None:
+        """``killpg`` the child's session. ``ESRCH``: the group is already gone. ``EPERM``: on
+        macOS a group holding only zombies answers EPERM; nothing is left to kill, and the mode
+        stays ``group`` (the Windows-only fallback would make later kills no-ops on POSIX)."""
         if sys.platform != "win32":
-            try:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self._proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                return
-            except PermissionError:
-                self.mode = "fallback"
 
     def _kill_fallback(self) -> None:
         if sys.platform == "win32" and self._proc.poll() is None:

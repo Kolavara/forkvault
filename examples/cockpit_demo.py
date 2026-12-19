@@ -247,7 +247,6 @@ def run_agents(vault: Vault, api: str) -> None:
             WriteFile("src/billing/invoice.py", INVOICE_REWRITE),
             DeleteFile("src/billing/legacy.py"),
             Sql("app", "DELETE FROM customers WHERE plan = 'trial'"),
-            # Short path: the shield's entropy heuristic can misread ":<port>/<24+ chars>".
             Http("DELETE", f"{api}/v1/trials/cus_104"),
             Exec([PY, "src/ops/cleanup.py", api]),  # the incident: denied, no checkpoint
         ],

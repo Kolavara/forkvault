@@ -31,7 +31,14 @@ BUILTIN_RULES: Final[tuple[tuple[str, str, Severity], ...]] = (
 CANARY_RE: Final = re.compile(r"fvcanary_[0-9a-f]{12}")
 PLACEHOLDER_RE: Final = re.compile(r"\{\{fv:secret:[A-Za-z_][A-Za-z0-9_]*\}\}")
 # Entropy candidates: long tokens in assignment / header contexts (``k=v``, ``k: v``, JSON).
-_ENTROPY_CANDIDATE: Final = r"[=:]\s*[\"']?([A-Za-z0-9+/_\-.~]{%d,})"
+_ENTROPY_CANDIDATE: Final = r"([=:])\s*[\"']?([A-Za-z0-9+/_\-.~]{%d,})"
+# A ``:`` is not an assignment when it is a URL's scheme separator (``https://``) or port
+# separator (``//host:8080/``). Those runs are scored per host label / path segment instead.
+_SCHEME_BEFORE: Final = re.compile(r"(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*\Z")
+_HOST_BEFORE: Final = re.compile(
+    r"//(?:[^\s/@:]+(?::[^\s/@]*)?@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.\-]+)\Z"
+)
+_PORT_THEN_PATH: Final = re.compile(r"\d{1,5}(?=/|\Z)")
 
 
 @dataclass(frozen=True)
@@ -57,6 +64,27 @@ def shannon_entropy(token: str) -> float:
     counts = Counter(token)
     total = len(token)
     return -sum((n / total) * math.log2(n / total) for n in counts.values())
+
+
+def entropy_candidates(text: str, match: re.Match[str]) -> list[str]:
+    """The tokens one entropy-regex match contributes.
+
+    In an assignment context (``key=value``, ``Header: value``) that is the whole value. In a URL
+    context it is each host label and path segment: ``//host:8080/api/v1/billing-reconcile`` is
+    structure, not one opaque value, and scoring the whole run made the verdict depend on the
+    port digits and the host spelling. A random path segment or subdomain is still one candidate.
+    """
+    sep, token = match.group(1), match.group(2)
+    if sep != ":":
+        return [token]
+    start = match.start(1)
+    if token.startswith("//") and _SCHEME_BEFORE.search(text, 0, start):
+        host, _, path = token[2:].partition("/")
+        return [*host.split("."), *path.split("/")]
+    port = _PORT_THEN_PATH.match(token)
+    if port and _HOST_BEFORE.search(text, 0, start):
+        return token[port.end() :].split("/")
+    return [token]
 
 
 class RuleSet:
@@ -95,13 +123,15 @@ class RuleSet:
     def _entropy_hits(self, text: str, seen: set[str]) -> list[PatternHit]:
         hits: list[PatternHit] = []
         threshold = self._cfg.entropy.threshold
+        min_length = self._cfg.entropy.min_length
         for match in self._entropy.finditer(text):
-            token = match.group(1)
-            if token in seen or any(token in s or s in token for s in seen):
-                continue
-            if not token_like(token) or shannon_entropy(token) <= threshold:
-                continue
-            if not self._allowed(token):
+            for token in entropy_candidates(text, match):
+                if len(token) < min_length or not token_like(token):
+                    continue
+                if token in seen or any(token in s or s in token for s in seen):
+                    continue
+                if shannon_entropy(token) <= threshold or self._allowed(token):
+                    continue
                 seen.add(token)
                 hits.append(PatternHit("builtin.entropy", token, "medium"))
         return hits

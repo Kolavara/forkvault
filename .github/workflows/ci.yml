@@ -1,0 +1,89 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      live:
+        description: "Also run the live Claude smoke test (costs money; needs ANTHROPIC_API_KEY)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: python ${{ matrix.python }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.12", "3.13"]   # CLAUDE.md invariant 9: Linux/macOS/Windows x 3.12/3.13
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: |
+          python -m pip install -U pip
+          python -m pip install -e ".[dev,anthropic,mcp]"
+      - name: Format
+        run: ruff format --check .
+      - name: Lint
+        run: ruff check .
+      - name: Type-check (strict)
+        run: mypy
+      - name: Tests (offline, $0) + coverage gate
+        run: pytest -m "not live" --cov=forkvault --cov-branch --cov-fail-under=90
+
+  cockpit:
+    name: cockpit (frontend gate)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cockpit
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: cockpit/package-lock.json
+      - run: npm ci
+      - name: Schema codegen drift check
+        run: npm run codegen:check
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  live:
+    name: live Claude smoke (manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.live
+    needs: python
+    runs-on: ubuntu-latest
+    env:
+      FORKVAULT_LIVE: "1"
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -e ".[dev,anthropic]"
+      - name: Live tests (ForkVault budget cap max_usd 0.50 per run)
+        run: pytest -m live tests/live -rs

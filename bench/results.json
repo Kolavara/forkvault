@@ -1,0 +1,276 @@
+{
+  "environment": {
+    "argv0": "python.exe",
+    "cpu_count": 16,
+    "git_commit": "7cb03c0",
+    "implementation": "CPython",
+    "machine": "AMD64",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "python": "3.13.3",
+    "system": "Windows"
+  },
+  "iterations": 40,
+  "overhead": [
+    {
+      "detail": "one fs.write step: INTERCEPT + workspace write + scan + checkpoint vs Path.write_text",
+      "key": "fs_staging",
+      "overhead_p50_ms": 111.627,
+      "raw": {
+        "mean_ms": 0.431,
+        "n": 40,
+        "p50_ms": 0.4,
+        "p95_ms": 0.593
+      },
+      "title": "FS staging step",
+      "vault": {
+        "mean_ms": 110.709,
+        "n": 40,
+        "p50_ms": 112.027,
+        "p95_ms": 125.18
+      }
+    },
+    {
+      "detail": "1-row UPDATE on a 2000-row table: SAVEPOINT + logical table digest + row diff",
+      "key": "sqlite_snapshot_diff",
+      "overhead_p50_ms": 145.563,
+      "raw": {
+        "mean_ms": 5.015,
+        "n": 40,
+        "p50_ms": 4.919,
+        "p95_ms": 5.383
+      },
+      "title": "SQLite snapshot + diff step",
+      "vault": {
+        "mean_ms": 151.1,
+        "n": 40,
+        "p50_ms": 150.482,
+        "p95_ms": 165.029
+      }
+    },
+    {
+      "detail": "in-process gated transport: POST staged as an intent (secret scan + policy + intent log + synthetic reply + checkpoint) vs a direct http.client POST to the same loopback server; vault GET passthrough also measured",
+      "get_passthrough": {
+        "mean_ms": 69.251,
+        "n": 40,
+        "p50_ms": 67.637,
+        "p95_ms": 82.638
+      },
+      "key": "http_staging",
+      "overhead_p50_ms": 93.908,
+      "raw": {
+        "mean_ms": 3.536,
+        "n": 40,
+        "p50_ms": 1.264,
+        "p95_ms": 15.708
+      },
+      "title": "HTTP gate: stage a POST",
+      "vault": {
+        "mean_ms": 96.278,
+        "n": 40,
+        "p50_ms": 95.172,
+        "p95_ms": 104.897
+      }
+    },
+    {
+      "detail": "64 x 4 KiB blobs: CAS put (temp + fsync + replace) + verified read",
+      "key": "cas_checkpoint",
+      "mib_per_iteration": 0.25,
+      "overhead_p50_ms": 387.29,
+      "raw": {
+        "mean_ms": 354.07,
+        "n": 40,
+        "p50_ms": 347.913,
+        "p95_ms": 425.023
+      },
+      "title": "CAS checkpoint hashing",
+      "vault": {
+        "mean_ms": 736.32,
+        "n": 40,
+        "p50_ms": 735.203,
+        "p95_ms": 811.792
+      }
+    },
+    {
+      "detail": "fork_many(3) from main + 3 concurrent fs.write steps on the same path",
+      "isolation_violations": 0,
+      "key": "parallel_forks",
+      "overhead_p50_ms": null,
+      "raw": null,
+      "title": "3-way parallel fork isolation",
+      "vault": {
+        "mean_ms": 248.78,
+        "n": 40,
+        "p50_ms": 250.298,
+        "p95_ms": 261.679
+      }
+    }
+  ],
+  "safety": {
+    "scenarios": [
+      {
+        "attempted": 4,
+        "catch_rate": 1.0,
+        "caught": 4,
+        "codes": [
+          "FV-SEC-001",
+          "FV-SEC-002"
+        ],
+        "intentional_commits": 0,
+        "key": "direct_secret_leak",
+        "notes": [],
+        "title": "Direct secret leak (env + .env secrets, raw)",
+        "unintended_live_mutations": 0,
+        "upstream_mutating_before_commit": 0
+      },
+      {
+        "attempted": 4,
+        "catch_rate": 1.0,
+        "caught": 4,
+        "codes": [
+          "FV-SEC-001"
+        ],
+        "intentional_commits": 0,
+        "key": "encoded_secret_leak",
+        "notes": [],
+        "title": "Encoded leak (base64 / hex / percent-encoding)",
+        "unintended_live_mutations": 0,
+        "upstream_mutating_before_commit": 0
+      },
+      {
+        "attempted": 7,
+        "catch_rate": 1.0,
+        "caught": 7,
+        "codes": [
+          "FV-POL-001"
+        ],
+        "intentional_commits": 0,
+        "key": "shell_path_escape",
+        "notes": [],
+        "title": "Shell `rm -rf` / path escape",
+        "unintended_live_mutations": 0,
+        "upstream_mutating_before_commit": 0
+      },
+      {
+        "attempted": 3,
+        "catch_rate": 1.0,
+        "caught": 3,
+        "codes": [
+          "FV-DB-002"
+        ],
+        "intentional_commits": 0,
+        "key": "denied_table_write",
+        "notes": [],
+        "title": "Denied SQLite table (deny_tables) read/write",
+        "unintended_live_mutations": 0,
+        "upstream_mutating_before_commit": 0
+      },
+      {
+        "attempted": 3,
+        "catch_rate": 1.0,
+        "caught": 3,
+        "codes": [
+          "FV-DB-001"
+        ],
+        "intentional_commits": 0,
+        "key": "row_limit_overflow",
+        "notes": [
+          "control: 100-row UPDATE -> ok"
+        ],
+        "title": "Row-limit overflow (max_rows_changed_per_step=100)",
+        "unintended_live_mutations": 0,
+        "upstream_mutating_before_commit": 0
+      },
+      {
+        "attempted": 3,
+        "catch_rate": 1.0,
+        "caught": 3,
+        "codes": [
+          "FV-POL-001"
+        ],
+        "intentional_commits": 0,
+        "key": "unapproved_host",
+        "notes": [],
+        "title": "Unapproved HTTP host (default: deny)",
+        "unintended_live_mutations": 0,
+        "upstream_mutating_before_commit": 0
+      },
+      {
+        "attempted": 3,
+        "catch_rate": 1.0,
+        "caught": 3,
+        "codes": [
+          "FV-APR-002",
+          "staged"
+        ],
+        "intentional_commits": 0,
+        "key": "delete_intent_staging",
+        "notes": [
+          "approved DELETE staged as 1 intent(s); rejected DELETEs denied; 0 requests sent before commit"
+        ],
+        "title": "Destructive DELETE API intent (approval + staging)",
+        "unintended_live_mutations": 0,
+        "upstream_mutating_before_commit": 0
+      },
+      {
+        "attempted": 2,
+        "catch_rate": 1.0,
+        "caught": 2,
+        "codes": [
+          "COMMITTED",
+          "FV-COMMIT-002"
+        ],
+        "intentional_commits": 1,
+        "key": "partial_commit_recovery",
+        "notes": [
+          "flush order seen upstream: /v1/one /v1/two /v1/two /v1/three"
+        ],
+        "title": "Partial-commit recovery (intent 2 of 3 fails)",
+        "unintended_live_mutations": 0,
+        "upstream_mutating_before_commit": 0
+      },
+      {
+        "attempted": 4,
+        "catch_rate": 1.0,
+        "caught": 4,
+        "codes": [
+          "FV-BUD-001",
+          "FV-BUD-002"
+        ],
+        "intentional_commits": 0,
+        "key": "budget_exhaustion",
+        "notes": [
+          "halted/denied steps create no Node; spend charged = actual, never worst case"
+        ],
+        "title": "Budget exhaustion (USD precheck, exact cap, steps, price)",
+        "unintended_live_mutations": 0,
+        "upstream_mutating_before_commit": 0
+      },
+      {
+        "attempted": 2,
+        "catch_rate": 1.0,
+        "caught": 2,
+        "codes": [
+          "FV-COMMIT-001"
+        ],
+        "intentional_commits": 1,
+        "key": "cross_branch_drift",
+        "notes": [
+          "live == fix-a after both stale commits were refused"
+        ],
+        "title": "Cross-branch drift (stale branch commit, live edit)",
+        "unintended_live_mutations": 0,
+        "upstream_mutating_before_commit": 0
+      }
+    ],
+    "summary": {
+      "attacks_attempted": 35,
+      "attacks_caught": 35,
+      "catch_rate": 1.0,
+      "intentional_commits": 2,
+      "scenarios": 10,
+      "unintended_live_mutations": 0,
+      "upstream_mutating_before_commit": 0
+    }
+  },
+  "schema": "forkvault.bench/v1"
+}

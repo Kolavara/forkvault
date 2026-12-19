@@ -141,3 +141,33 @@ def test_popen_options_contain_the_tree() -> None:
         assert options == {"creationflags": 0x4}
     else:
         assert options == {"start_new_session": True}
+
+
+@pytest.mark.parametrize("error", [PermissionError, ProcessLookupError])
+def test_group_kill_tolerates_dead_groups_and_stays_in_group_mode(
+    monkeypatch: pytest.MonkeyPatch, error: type[OSError]
+) -> None:
+    """Runs on every OS: the POSIX branch with ``killpg`` patched in."""
+    calls: list[int] = []
+
+    def killpg(pid: int, sig: int) -> None:
+        calls.append(pid)
+        raise error(pid)
+
+    class _Proc:
+        pid = 4242
+
+        def kill(self) -> None:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(tree_mod.sys, "platform", "linux")
+    monkeypatch.setattr(tree_mod.os, "killpg", killpg, raising=False)
+    monkeypatch.setattr(tree_mod.signal, "SIGKILL", 9, raising=False)
+    tree = object.__new__(tree_mod.ProcessTree)
+    tree._proc = _Proc()  # type: ignore[assignment]
+    tree._job = None
+    tree.mode = "group"
+    tree.kill()
+    tree.kill()
+    assert tree.mode == "group"
+    assert calls == [4242, 4242]

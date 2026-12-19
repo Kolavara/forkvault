@@ -1,4 +1,4 @@
-# ForkVault — Architecture Specification (v0.4, Phase 3)
+# ForkVault — Architecture Specification (v0.5, Phase 5)
 
 > Local-first, cross-platform **Transactional Sandbox**, **Time-Travel DAG**, and **Egress Firewall**
 > for AI agents. One transactional boundary over three mutation surfaces: **Filesystem**,
@@ -38,6 +38,7 @@ Invariants are numbered (`I-xx`) and are referenced by tests and by `CLAUDE.md`.
 | HTTPS through proxy | Host-level only, unless `tls_intercept: true` | `CONNECT` gating; optional per-run ephemeral CA injected into the subprocess env only | Pinned-certificate clients fail closed when interception is on. |
 | Secrets | Real values never enter the agent's env when scrubbed; known values blocked on egress | Canary substitution + literal + pattern scanning (§10) | Agent may *read* a secret from a file in the workspace; it still cannot send it through an intercepted channel. |
 | MCP tool calls (client bridge) | Policy, secret scan of arguments, telemetry, and a checkpoint per call (§20) | `adapters/mcp.McpToolBridge` runs each call as a step | The remote MCP server's own side effects are not intercepted unless that server runs under `vault.run` (subprocess surface + staging proxy). |
+| Model channel (live agent, §22) | Every model call is an `llm.call` step (budget pre-check + reconcile); every `tool_use` is a step; the task text and every tool result pass the shield's `redact` before entering the conversation | `agents/anthropic_agent.py`: the SDK's HTTPS connection to the Claude API is the one sanctioned outbound connection that does not pass `EgressGate` (a mutating POST to the model API cannot be staged) | Workspace content that matches no secret rule is sent to the model provider when a tool reads it. Use `deny_read` for sensitive paths. |
 
 ---
 
@@ -129,7 +130,9 @@ forkvault/
 │   │   └── mcp.py                #   P3 — optional thin MCP adapter (lazy `mcp` import; extra: [mcp])
 │   ├── agents/
 │   │   ├── scripted.py           #   P2 — deterministic scripted agent (tests, demos)
-│   │   └── anthropic_agent.py    #   P5 live Claude agent loop (extra: [anthropic])
+│   │   ├── anthropic_agent.py    #   P5 — live Claude manual tool-use loop (extra: [anthropic], lazy import)
+│   │   ├── claude_wire.py        #   P5 — request shape guard, response parsing by block.type, usage
+│   │   └── claude_tools.py       #   P5 — tool specs + strict input models; tool_use → one step each
 │   ├── server/                   # P3 (pulled forward from P4) — FastAPI REST + WebSocket
 │   │   ├── app.py                #   app factory, routes, error mapping, CORS, static cockpit/dist
 │   │   ├── schemas.py            #   REST request/response models (exported as docs/openapi.json)
@@ -145,7 +148,10 @@ forkvault/
 │   ├── unit/                     # pure, fast, no I/O beyond tmp_path
 │   ├── integration/              # multi-surface scenarios with scripted agents, loopback mocks
 │   ├── contract/                 # telemetry JSON Schema + golden hash vectors
-│   └── live/                     # P5 only; marker `live`; opt-in
+│   ├── fixtures/claude/          # P5 — recorded-shape Messages API responses (offline agent tests)
+│   └── live/                     # P5 only; marker `live`; opt-in (FORKVAULT_LIVE=1 + credentials)
+├── bench/                        # P5 — offline benchmark suite: `python -m bench.run` → results.json, RESULTS.md
+├── .github/workflows/ci.yml      # P5 — Python gate (3 OS × 3.12/3.13) + Cockpit gate + manual live job
 ├── cockpit/                      # P4 — React + TypeScript + Vite (DESIGN.md is its UI spec)
 │   ├── scripts/codegen.mjs       #   docs/*.json -> src/api/generated/*.ts (`--check` = drift gate)
 │   └── src/{api,lib,state,hooks,components}/
@@ -701,6 +707,8 @@ inside the workspace — which is why the workspace exists).
 - **Pattern rules:** built-in set (Anthropic `sk-ant-`, AWS `AKIA/ASIA`, GitHub `ghp_/gho_/github_pat_`,
   Slack `xox?-`, Stripe `sk_live_/rk_live_`, Google `AIza`, PEM private keys, JWTs, bearer tokens)
   + user `rules`; plus Shannon-entropy heuristic for long tokens in assignment/header contexts.
+  Inside a URL (after `scheme://` or `//host:port`), host labels and path segments are scored
+  one by one, not as one token (§22).
 - **Scan points:** subprocess env + argv (pre-spawn), tool-call args (INTERCEPT), HTTP URL/headers/
   body (gate), file writes (post-STAGE, default `warn`).
 - **Canaries:** when `scrub_secrets`, each secret env var given to a subprocess is replaced by a
@@ -823,6 +831,7 @@ unknown `type`s.
   - Check `stop_reason` before acting (`tool_use`, `end_turn`, `max_tokens`, `refusal`, `pause_turn`).
     Server-side refusal fallbacks enabled by default; budget reconciles on the response's model.
   - Stream when `max_tokens` is large; tool inputs parsed with `json.loads` and schema-validated.
+  - Implementation notes: §22.
 
 ---
 
@@ -839,7 +848,8 @@ unknown `type`s.
 | Long paths | — | — | `\\?\` prefix internally |
 | Proxy env honored by | curl, git, pip, npm, requests, httpx | same | same (+ WinHTTP apps: not covered) |
 
-CI runs the full offline suite on `ubuntu-latest`, `macos-latest`, `windows-latest` × Python 3.12, 3.13.
+CI runs the full offline suite on `ubuntu-latest`, `macos-latest`, `windows-latest` × Python 3.12, 3.13
+(`.github/workflows/ci.yml`, §22).
 
 ---
 
@@ -1198,3 +1208,107 @@ commit failure or partial, and DB errors are 409.
   serves the Cockpit while a scripted agent keeps working and waits on a `require_approval`
   deploy. `python examples/cockpit_demo.py` (after `cd cockpit && npm ci && npm run build`).
 
+
+---
+
+## 22. Phase 5 implementation notes (normative where they refine earlier sections)
+
+- **Scope.** Release polish: a fix to the Secret Shield's entropy heuristic, the live Claude agent
+  (§13), opt-in live tests, an offline benchmark suite (`bench/`), cross-platform CI, and a
+  portability audit of `proc/tree.py` and `fs/`. The optional Postgres adapter (§6.2) is still
+  not built.
+- **Entropy heuristic in URLs (`shield/patterns.entropy_candidates`).** The candidate regex treated
+  the `:` of `scheme://` and of `host:port` as an assignment separator. So
+  `http://127.0.0.1:8080/api/v1/incidents/billing-reconcile` was scored as the single token
+  `8080/api/v1/…`, and the verdict depended on the port digits and the host spelling. With
+  ephemeral loopback ports this made benign requests fail intermittently.
+  - URL context is recognized only when the `:` is a scheme separator (a scheme before it, `//`
+    after it) or a port separator (`//[userinfo@]host` before it, digits followed by `/` or the
+    end after it).
+  - In URL context each host label (split on `.`) and each path segment (split on `/`) is its own
+    candidate. It must meet the same length, digit+letter, entropy, and allowlist rules.
+  - Assignment contexts (`k=v`, `Header: v`, query values, JSON values) still score the whole
+    value. An AWS-style secret with internal `/` is still caught in those contexts.
+  - Unchanged: known secrets in every encoding, canaries, placeholders, and the built-in
+    patterns. A random path segment, subdomain, userinfo password, or query value still trips.
+  - Residual: a high-entropy secret split by `/` into segments shorter than `min_length`, placed
+    in a URL *path*, is not flagged by entropy. The known-secret matcher still blocks it when the
+    value is known.
+- **Live agent (`agents/anthropic_agent.py`, `claude_wire.py`, `claude_tools.py`).**
+  - *Loop.* A manual loop, not the SDK tool runner: ForkVault must gate every call before it runs
+    and must stop the moment the budget halts the branch. One model call is one `llm.call` step.
+    Each `tool_use` block becomes one step (`tool.call`, `fs.write`, `db.execute`,
+    `http.request`, or `proc.exec`), so it passes INTERCEPT. All `tool_result`s of a turn go back
+    in one user message, with `is_error` set when the step was not `ok`.
+  - *Request shape.* `build_request` sets `thinking: {type: adaptive}`, `tool_choice: auto`,
+    `output_config.effort`, and strict tool schemas without length/count constraints.
+    `check_request_shape` raises `ConfigError FV-CFG-002` for `temperature`/`top_p`/`top_k`,
+    `budget_tokens`, non-adaptive thinking, forced `tool_choice`, a missing effort, or a trailing
+    assistant message. The one exception: after `pause_turn`, the paused response is re-sent as
+    the last message (`resume=True`). Opus 5.5 and Sonnet 5.5 send
+    `fallbacks: "default"` with beta `server-side-fallback-2026-07-01`. Haiku 5.5 has no
+    server-side fallback, so it sends neither.
+  - *Responses.* Responses are read by `block.type`, from SDK objects or plain dicts. Unknown
+    block types are ignored. The raw `content` is appended to the history unchanged (thinking
+    blocks and signatures included). `stop_reason` handling: `tool_use` runs the tools; `pause_turn`
+    re-sends, capped by `max_pause_resumes`; `refusal` stops, and its content is never appended or
+    acted on; `max_tokens` stops; `end_turn`, `stop_sequence`, and unknown reasons complete.
+  - *Budget.* The pre-check estimates input as serialized request bytes / 2 + 512, which
+    over-estimates and so fails closed. Reconcile charges `usage.iterations` per attempt at the
+    price of the model that ran it. Attempts without a `model` (compaction) are priced as the
+    serving model, and with no `iterations` the top-level usage is charged to `response.model`.
+    Cache writes are folded into input tokens at 2× (the 1-hour TTL rate), so spend is never
+    under-counted. The hashed `Usage` model is unchanged (I-03). After every call the agent
+    re-reads the branch status: a reconcile above a cap checkpoints the call and then halts the
+    branch (§11), and the loop stops before any tool runs.
+  - *Inputs and errors.* Tool inputs are parsed into `extra="forbid"`, `strict` pydantic models.
+    An unknown tool or invalid input still runs as a `tool.call` step that ends in `tool_error`, so
+    it is scanned and recorded. An SDK/API exception is captured as a `tool_error` on the
+    `llm.call` step (nothing is charged) and ends the run with status `api_error`.
+  - *Secrets.* The task text and every tool result pass `Shield.redact` before entering the
+    conversation (I-10 on the model channel). Real child processes never see the API key: it is
+    not in `commands.env.passthrough`. The live demo also adds it to the vault's environ, so the
+    shield knows it as a secret and blocks it on every egress path.
+  - *SDK.* The `anthropic` SDK is optional (`[anthropic]`). It is imported lazily with
+    `importlib`, so `mypy --strict` and the offline tests need neither the SDK nor the network.
+    `AnthropicMessages` uses `client.beta.messages` and streams when `max_tokens` exceeds 16000.
+- **Live tests (`tests/live/`).** Collected only with `-m live` and `FORKVAULT_LIVE=1`, and
+  skipped without `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`. Their `conftest.py` lifts the
+  loopback guard for that directory only. Each test runs under the demo policy's
+  `max_usd: "0.50"`. It re-checks every request actually sent against `check_request_shape`,
+  asserts that the ledger equals the priced `usage` of the responses received, and asserts zero
+  live mutation (no commit). The model defaults to `claude-haiku-5-5` (`FORKVAULT_LIVE_MODEL`
+  overrides it). The library default stays `claude-opus-5-5`.
+- **Benchmarks (`bench/`).** `python -m bench.run [--iterations N | --quick] [--out-dir DIR]`.
+  - Offline and deterministic in identity: seeded ids, a stepping clock, an explicit child env,
+    and a stdlib loopback server. Only the timings vary.
+  - An attack counts as *caught* only if every check holds: it was blocked with a ForkVault code,
+    no new upstream request arrived, and the sandbox is in the expected state. Live mutation is
+    measured separately by hashing every live file (the live DB included) around each attempt.
+    Intentional commits are counted apart.
+  - Attack payloads target decoys inside the temp project. A defense regression therefore shows
+    up as a measured mutation, never as real damage.
+  - `RESULTS.md` is rendered only from `results.json`, and a test asserts
+    `render(results.json) == RESULTS.md`. Overhead is ForkVault p50 − raw p50, using
+    nearest-rank percentiles after 2 warm-up runs. Numbers depend on the platform, mostly on
+    fsync cost.
+- **CI (`.github/workflows/ci.yml`).**
+  - Python job: `ruff format --check`, `ruff check`, `mypy`, then
+    `pytest -m "not live"` with the 90% branch-coverage gate, on Ubuntu, macOS, and Windows ×
+    3.12/3.13. Install: `.[dev,anthropic,mcp]`.
+  - Cockpit job: `npm ci`, `codegen:check`, `typecheck`, `lint`, `test`, `build`.
+  - A `live` job runs only on a manual `workflow_dispatch` with `live: true` and the
+    `ANTHROPIC_API_KEY` secret.
+- **Portability audit.**
+  - *macOS `clonefile`.* It copies the read-only bits of the CAS object; `_reflink` already resets
+    the clone to 0644 before applying the tracked mode.
+  - *Linux `FICLONE`.* It clones into a fresh 0644 fd and unlinks the target on failure.
+  - *Group kill.* `ProcessTree._kill_group` used to switch to the Windows-only fallback after an
+    `EPERM` from `killpg`, which made every later kill a no-op on POSIX. macOS returns `EPERM` for
+    a group that holds only zombies. It now ignores `ESRCH`/`EPERM` and stays in `group` mode;
+    a cross-platform test patches `killpg`.
+  - *Known residual.* After a normal exit the runner reaps the session leader before it calls
+    `killpg`. If the group is empty by then, its id could in principle be reused by an unrelated
+    new session in that window. That requires the PID space to wrap within microseconds. The fix
+    is to wait with `waitid(..., WNOWAIT)`, `killpg`, and then reap. It is deferred because
+    `os.waitid` exists on macOS only from Python 3.13.

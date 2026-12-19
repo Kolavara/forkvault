@@ -33,6 +33,7 @@ python -m pip install -e ".[dev]"    # Phase 3+: ".[dev,tls]"  Phase 5: ".[dev,a
 | One test | `pytest tests/unit/test_hashing.py::test_golden_vectors -x` |
 | Coverage gate | `pytest --cov=forkvault --cov-branch --cov-fail-under=90` |
 | Live tests (Phase 5 only, costs money) | `FORKVAULT_LIVE=1 pytest -m live` |
+| Benchmarks (offline; rewrites `bench/results.json` + `bench/RESULTS.md`) | `python -m bench.run` |
 | Cockpit (Phase 4) | `cd cockpit && npm ci && npm run typecheck && npm run lint && npm test && npm run build` |
 | **Full gate** | `ruff format --check . && ruff check . && mypy && pytest --cov=forkvault --cov-branch --cov-fail-under=90` |
 
