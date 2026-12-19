@@ -41,8 +41,12 @@ def _is_node(svc: Services, oid: str) -> bool:
 
 def fork(svc: Services, new_name: str, source_ref: str) -> Branch:
     node_id = resolve_node(svc, source_ref)
+    return fork_at(svc, new_name, node_id, baseline_for(svc, source_ref, node_id))
+
+
+def fork_at(svc: Services, new_name: str, node_id: str, baseline: str) -> Branch:
+    """Create ``new_name`` at an already-resolved node (parallel forks pin one checkpoint)."""
     node = svc.node(node_id)
-    baseline = _baseline_for(svc, source_ref, node_id)
     try:
         branch = Branch(name=new_name, head=node_id, fork_point=node_id, baseline=baseline)
     except ValidationError as exc:
@@ -57,7 +61,7 @@ def fork(svc: Services, new_name: str, source_ref: str) -> Branch:
     return branch
 
 
-def _baseline_for(svc: Services, source_ref: str, node_id: str) -> str:
+def baseline_for(svc: Services, source_ref: str, node_id: str) -> str:
     """The live baseline if the fork point descends from it; else the source's own baseline."""
     live = svc.refs.read_baseline()
     if is_ancestor(svc.node, live, node_id):

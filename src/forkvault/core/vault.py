@@ -10,13 +10,15 @@ from typing import Concatenate, Self
 
 from pydantic import JsonValue
 
-from forkvault.core import branch_ops, lifecycle
+from forkvault.core import branch_ops, compare, lifecycle, parallel
 from forkvault.core import commit as commit_ops
 from forkvault.core.context import ToolContext
 from forkvault.core.errors import ConfigError
 from forkvault.core.exchange import HttpReply, ProcOutcome
+from forkvault.core.index import DagIndex
 from forkvault.core.models import Branch, DeltaSet, HttpIntent, IntentStatus, Node, StateDigest
 from forkvault.core.models.state import EMPTY_INTENT_LOG
+from forkvault.core.models.views import Comparison, DagView
 from forkvault.core.services import Services
 from forkvault.policy.engine import PolicyEngine
 from forkvault.policy.matchers import normalize_argv
@@ -25,6 +27,7 @@ from forkvault.policy.matchers import normalize_argv
 class Vault:
     def __init__(self, svc: Services) -> None:
         self._svc = svc
+        self._index: DagIndex | None = None
 
     def close(self) -> None:
         """Stop background resources (egress proxy, HTTP clients). Idempotent."""
@@ -220,6 +223,30 @@ class Vault:
     def diff(self, a: str, b: str) -> Mapping[str, DeltaSet]:
         return branch_ops.diff(self._svc, a, b)
 
+    def fork_many(self, names: Sequence[str], source: str = "main") -> list[Branch]:
+        """Fork every name from the same checkpoint (parallel time travel, §20)."""
+        return parallel.fork_many(self._svc, source, names)
+
+    def run_parallel[T](
+        self, jobs: Mapping[str, Callable[[str], T]], *, max_workers: int | None = None
+    ) -> dict[str, T]:
+        """Run ``jobs[branch](branch)`` concurrently, one thread per branch."""
+        return parallel.run_parallel(jobs, max_workers=max_workers)
+
+    def compare(self, a: str, b: str) -> Comparison:
+        """Unified cross-branch diff over files, DB rows, and staged HTTP intents."""
+        return compare.compare(self._svc, a, b)
+
+    @property
+    def index(self) -> DagIndex:
+        """The derived, rebuildable DAG index (I-11)."""
+        if self._index is None:
+            self._index = DagIndex(self._svc)
+        return self._index
+
+    def dag(self) -> DagView:
+        return self.index.dag()
+
     def resolve(self, ref: str) -> str:
         return branch_ops.resolve_node(self._svc, ref)
 
@@ -230,5 +257,5 @@ class Vault:
     def commit(self, branch: str, *, approved: bool = False) -> commit_ops.CommitResult:
         return commit_ops.commit(self._svc, branch, approved=approved)
 
-    def recover(self) -> list[commit_ops.RecoveryAction]:
-        return commit_ops.recover(self._svc)
+    def recover(self, branch: str | None = None) -> list[commit_ops.RecoveryAction]:
+        return commit_ops.recover(self._svc, branch=branch)

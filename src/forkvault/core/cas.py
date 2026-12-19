@@ -101,6 +101,19 @@ class ObjectStore:
                 context={"object_id": oid, "model": cls.__name__},
             ) from exc
 
+    def iter_ids(self) -> list[str]:
+        """Every stored object id, sorted (used by the derived index rebuild, I-11)."""
+        base = self.root / "sha256"
+        if not base.is_dir():
+            return []
+        return sorted(
+            HASH_PREFIX + bucket.name + p.name
+            for bucket in base.iterdir()
+            if bucket.is_dir() and len(bucket.name) == 2
+            for p in bucket.iterdir()
+            if len(bucket.name + p.name) == _HEX_LEN
+        )
+
     def find_prefix(self, hex_prefix: str) -> list[str]:
         """Resolve an abbreviated id (≥ 4 hex chars) to full ids."""
         hexd = hex_prefix.removeprefix(HASH_PREFIX).lower()

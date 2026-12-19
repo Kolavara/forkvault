@@ -55,6 +55,10 @@ class Layout:
         return self.state / "intents.json"
 
     @property
+    def approvals(self) -> Path:
+        return self.state / "approvals"
+
+    @property
     def cassettes(self) -> Path:
         return self.state / "cassettes"
 

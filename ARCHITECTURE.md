@@ -1,4 +1,4 @@
-# ForkVault — Architecture Specification (v0.3, Phase 2)
+# ForkVault — Architecture Specification (v0.4, Phase 3)
 
 > Local-first, cross-platform **Transactional Sandbox**, **Time-Travel DAG**, and **Egress Firewall**
 > for AI agents. One transactional boundary over three mutation surfaces: **Filesystem**,
@@ -37,6 +37,7 @@ Invariants are numbered (`I-xx`) and are referenced by tests and by `CLAUDE.md`.
 | HTTP via ForkVault transport / proxy | **Strong** for in-process `httpx` and proxy-respecting clients | `EgressGate` (single decision point) behind an `httpx` transport and a loopback `aiohttp` proxy | Clients that ignore `HTTP(S)_PROXY` or use raw sockets are not intercepted. Recommend OS/container egress rules in addition. |
 | HTTPS through proxy | Host-level only, unless `tls_intercept: true` | `CONNECT` gating; optional per-run ephemeral CA injected into the subprocess env only | Pinned-certificate clients fail closed when interception is on. |
 | Secrets | Real values never enter the agent's env when scrubbed; known values blocked on egress | Canary substitution + literal + pattern scanning (§10) | Agent may *read* a secret from a file in the workspace; it still cannot send it through an intercepted channel. |
+| MCP tool calls (client bridge) | Policy, secret scan of arguments, telemetry, and a checkpoint per call (§20) | `adapters/mcp.McpToolBridge` runs each call as a step | The remote MCP server's own side effects are not intercepted unless that server runs under `vault.run` (subprocess surface + staging proxy). |
 
 ---
 
@@ -57,10 +58,14 @@ forkvault/
 │   │   ├── hashing.py            #   canonical JSON + domain-separated SHA-256 (§3)
 │   │   ├── relpath.py            #   pure RelPath normalization (§6.1; string-only, no FS access)
 │   │   ├── models/               #   pydantic v2 frozen models (§4), one module per concept
+│   │   │   └── views.py          #   P3 — derived read models: NodeSummary, DagView, Comparison
 │   │   ├── cas.py                #   content-addressed object store (§5)
 │   │   ├── refs.py               #   branch refs, compare-and-swap head updates, file locks
 │   │   ├── dag.py                #   ancestry, ancestor tests, traversal
-│   │   ├── index.py              #   (deferred) rebuildable SQLite index over objects (query only)
+│   │   ├── index.py              #   P3 — derived, rebuildable SQLite DAG index (I-11)
+│   │   ├── compare.py            #   P3 — cross-branch diff (files + DB rows + staged intents)
+│   │   ├── parallel.py           #   P3 — fork N branches from one checkpoint; run them concurrently
+│   │   ├── approval_queue.py     #   P3 — file-backed approval queue + `QueueBroker` (Cockpit/REST)
 │   │   ├── surface.py            #   `Surface` protocol + StepScope / SurfaceResult / PreparedSurface
 │   │   ├── context.py            #   `ToolContext` (in-process tool API)
 │   │   ├── services.py           #   shared service bundle, quarantine guard
@@ -102,6 +107,7 @@ forkvault/
 │   ├── proc/                     # P2 — the ONLY module that spawns processes
 │   │   ├── runner.py             #   ProcRunner: gate → approve → spawn (argv, no shell) → capture
 │   │   ├── env.py                #   scrubbed child env: passthrough, canaries, proxy + base-URL vars
+│   │   ├── tree.py               #   P3 — process-tree containment (Job Object / process group)
 │   │   └── argv.py               #   argv validation, live-root / `..` reference checks
 │   ├── egress/                   # P2 (pulled forward from P3) — outbound HTTP firewall + staging
 │   │   ├── gate.py               #   EgressGate: the ONLY egress decision point
@@ -119,14 +125,21 @@ forkvault/
 │   │   ├── events.py, bus.py, sink_jsonl.py, schema_export.py (P4)
 │   ├── adapters/                 # integration surfaces (protocol-agnostic)
 │   │   ├── tools.py              #   P1 @vault.tool decorator + ToolContext
-│   │   └── mcp_server.py         #   P5 optional thin MCP wrapper (extra: [mcp])
+│   │   ├── session.py            #   P3 — Python SDK: ForkVaultSession, @vault_tool, agent_result
+│   │   └── mcp.py                #   P3 — optional thin MCP adapter (lazy `mcp` import; extra: [mcp])
 │   ├── agents/
 │   │   ├── scripted.py           #   P2 — deterministic scripted agent (tests, demos)
 │   │   └── anthropic_agent.py    #   P5 live Claude agent loop (extra: [anthropic])
-│   ├── server/                   # P4 — FastAPI REST + WebSocket for the Cockpit
-│   │   ├── app.py, routes.py, ws.py, auth.py
+│   ├── server/                   # P3 (pulled forward from P4) — FastAPI REST + WebSocket
+│   │   ├── app.py                #   app factory, routes, error mapping, CORS, static cockpit/dist
+│   │   ├── schemas.py            #   REST request/response models (exported as docs/openapi.json)
+│   │   ├── deps.py               #   ServerState, bearer token, Origin allow-list, loopback check
+│   │   ├── ws.py, hub.py         #   WS /ws/telemetry; TelemetryHub (bus sink + JSONL tailer)
+│   │   ├── views.py              #   vault state → response models
+│   │   ├── launch.py, openapi.py #   `forkvault serve` wiring; deterministic OpenAPI export
 │   └── cli/                      # P1 — typer + rich
-│       └── main.py               #   forkvault init|status|log|diff|fork|rollback|commit|run|recover|serve
+│       └── main.py               #   forkvault init|status|log|diff|compare|fork|rollback|commit|run|recover|serve|openapi
+├── docs/openapi.json             # P3 — committed API contract (a contract test fails on drift)
 ├── tests/
 │   ├── unit/                     # pure, fast, no I/O beyond tmp_path
 │   ├── integration/              # multi-surface scenarios with scripted agents, loopback mocks
@@ -352,6 +365,7 @@ class SecretFinding(FrozenModel):
 ├── cassettes/                       # GET record/replay index → objects
 ├── ca/                              # ephemeral TLS CA (0600; only if tls_intercept)
 ├── locks/                           # portable lock files (O_CREAT|O_EXCL + pid/host stamp)
+├── approvals/                       # P3 — pending approval requests + answers (§20)
 └── index.sqlite                     # derived query index (I-11)
 ```
 
@@ -791,8 +805,9 @@ unknown `type`s.
 - **Subprocess/CLI:** `vault.run(argv)` — cwd = branch workspace, scrubbed env, proxy vars,
   timeout, output captured to CAS. Unmodified third-party CLIs work this way.
 - **HTTP clients:** gated `httpx` transport in-process; proxy env for subprocesses.
-- **MCP (optional, P5):** `adapters/mcp_server.py` exposes a vault's tools over MCP; it depends
-  on core, core never depends on it.
+- **MCP (optional, P3):** `adapters/mcp.py`. `McpToolBridge` turns each MCP tool call into a
+  step, and `serve_tools` exposes `@vault_tool` functions over MCP. It depends on core; core never
+  depends on it, and `mcp` is imported lazily (§20).
 - **Agents:** `agents/scripted.py` replays a deterministic list of actions (all offline tests).
   `agents/anthropic_agent.py` (P5) — manual tool-use loop so every `tool_use` passes through
   INTERCEPT. API constraints for Phase 5:
@@ -848,6 +863,9 @@ Base `ForkVaultError(code: str, message: str, context: dict)`; codes are stable 
 | `IntegrityError` | `FV-INT` | 001 hash mismatch → branch quarantined, 002 object missing, 003 canonicalization |
 | `ConcurrencyError` | `FV-BR` | 001 branch exists, 002 lock held, 003 CAS generation mismatch |
 | `BranchNotFoundError` / `InvalidTargetError` / `BranchStateError` | `FV-BR` | 004 / 005 bad ref or name / 006 status forbids the operation |
+| `ParallelBranchError` | `FV-BR-007` | one or more branches of a parallel run failed (`context.failed`: branch → code) |
+| `ApprovalNotFoundError` | `FV-APR-003` | no pending approval with this id (unknown, answered, or withdrawn) |
+| *(HTTP transport only)* | `FV-API-<status>` | 401 bad/missing token, 403 bad Origin, 404 unknown route, 422 invalid request, 503 no vault |
 
 Class names carry an `Error` suffix (ruff `N818`); the codes, not the class names, are stable API.
 
@@ -856,13 +874,31 @@ never as raw tracebacks.
 
 ---
 
-## 16. Cockpit API (Phase 4 preview)
+## 16. Cockpit API (built in Phase 3; contract in `docs/openapi.json`)
 
-Server binds `127.0.0.1` only; per-launch random bearer token printed by `forkvault serve`;
-WebSocket checks `Origin`. REST `/api/v1`: `GET runs`, `GET runs/{id}/events?after_seq=`,
-`GET nodes/{id}`, `GET nodes/{a}/diff/{b}?surface=fs|db|http`, `GET branches`,
-`POST branches` (fork), `POST branches/{name}/rollback`, `POST branches/{name}/commit`,
-`POST approvals/{id}`. WS `/api/v1/ws?run_id=&after_seq=` streams envelopes from §12.
+The server binds loopback only (`127.0.0.1`, `::1`, `localhost`; anything else is `FV-CFG-002`).
+`forkvault serve` prints a random bearer token per launch (`--token` / `FORKVAULT_TOKEN` override).
+Every route except `GET /api/health` needs `Authorization: Bearer <token>`. Any request that
+carries an `Origin` header must come from the allow-list: Vite dev (`localhost:5173`,
+`127.0.0.1:5173`) and the server's own origin. CORS allows the same origins, but protection does
+not rely on CORS.
+
+| Route | Purpose |
+|---|---|
+| `GET /api/health` | liveness + API version (public) |
+| `GET /api/status` | project name (never an absolute path), run id, baseline, active branch, branches, policy summary, budget ledger, pending approvals |
+| `GET /api/dag` | `DagView`: branches (with alert counts), nodes (`NodeSummary`), parent edges |
+| `GET /api/nodes/{ref}` | the node, its decisions, file/row deltas, intents added, index summary |
+| `GET /api/diff?from_id=&to_id=&patch=` | `Comparison` (§20) + optional unified patch per file |
+| `GET /api/approvals`, `POST /api/approvals/{id}` | pending approvals; `{approved, reason, by}` resolves one |
+| `POST /api/branches/fork` | `{name, from_ref}` → `201 Branch` |
+| `POST /api/branches/{name}/rollback` / `commit` / `recover` | `{target}` / `{approved}` / no body |
+| `WS /ws/telemetry?token=&run_id=&after_seq=` | recent history, then live `forkvault.event/v1` frames (close 4401 bad token, 4403 bad origin) |
+
+Errors are always `{"error": {"code", "message"}}`. The HTTP status follows the error class:
+not found (`FV-BR-004`, `FV-INT-002`, `FV-APR-003`) is 404; bad ref or config is 400; policy and
+approval denials are 403; integrity is 500; egress is 502; concurrency, branch state, drift,
+commit failure or partial, and DB errors are 409.
 
 ---
 
@@ -884,7 +920,7 @@ WebSocket checks `Origin`. REST `/api/v1`: `GET runs`, `GET runs/{id}/events?aft
 
 - **Scope.** By request, the SQLite surface (§6.2) was delivered in Phase 1 together with the FS
   surface, so checkpoints, rollback, fork, and commit already cover FS + DB. Not yet built:
-  `core/index.py` (I-11 holds trivially: there is no index). `proc/`, `egress/`, `shield/`, and
+  `core/index.py` (I-11 held trivially: there was no index; built in Phase 3, §20). `proc/`, `egress/`, `shield/`, and
   `agents/scripted.py` arrived in Phase 2 (§19).
 - **Wiring.** `forkvault/runtime.py` builds `Services` + surfaces; `core` reaches surfaces only via
   the `Surface` protocol. `ToolContext` lives in `core/context.py` (re-exported by
@@ -982,9 +1018,8 @@ WebSocket checks `Origin`. REST `/api/v1`: `GET runs`, `GET runs/{id}/events?aft
   - proxy and base-URL variables are added.
 
   On Windows, the passthrough list must include `SYSTEMROOT` for Python and most tools to start.
-  stdout/stderr are capped at 1 MiB each (stored as CAS blobs, `truncated` flag). On timeout, only
-  the direct child is killed (no process-group kill yet), and the result is a `tool_error`
-  checkpoint. The FS changes a child makes are picked up by the normal workspace scan.
+  stdout/stderr are capped at 1 MiB each (stored as CAS blobs, `truncated` flag). On timeout the
+  result is a `tool_error` checkpoint; since Phase 3 the whole process tree is killed (§20). The FS changes a child makes are picked up by the normal workspace scan.
   `db/surface.py` detects external writers (file size/mtime/change counter/WAL signature taken at
   step start) and then takes a full digest. It applies table policy after the fact
   (`readonly_tables`/`deny_tables` ⇒ step aborted, branch DB rebuilt).
@@ -1009,3 +1044,99 @@ WebSocket checks `Origin`. REST `/api/v1`: `GET runs`, `GET runs/{id}/events?aft
   `http.intent.staged`, `approval.requested`, `approval.resolved`, `budget.updated`,
   `commit.intent_flushed`, `commit.partial` (§12.2). `EventBus.emit` is thread-safe: the proxy
   thread and the step thread share one gap-free `seq`.
+
+---
+
+## 20. Phase 3 implementation notes (normative where they refine earlier sections)
+
+- **Scope.** By request, Phase 3 delivered parallel time travel, the derived DAG index,
+  cross-branch compare, process-tree containment, the Python SDK and optional MCP adapter, and
+  (pulled forward from Phase 4) the FastAPI + WebSocket server and its OpenAPI contract. §19 lists
+  the items of the original Phase 3 gate that Phase 2 already covered. HTTPS interception stays
+  deferred (§17.5).
+- **Derived DAG index (`core/index.py`, I-11).** `.forkvault/index.sqlite` caches one
+  `NodeSummary` per node: state digests, action, outcome, delta counts, the step's `Usage` (its
+  budget delta), the lineage `cumulative_usd`, and `NodeMeta` creation data. It also caches alert
+  counts per node and per branch: `warn`/`critical` events and `secret.detected`, read from
+  `runs/*/events.jsonl`. The sources of truth stay the CAS, `refs/`, `meta/`, and the telemetry
+  JSONL.
+  - `sync()` is incremental. It indexes nodes reachable from the baseline and the branch heads,
+    plus every node with a `meta/` sidecar (so nodes orphaned by a rollback are kept). It tails
+    event files from a stored byte offset; a half-written last line waits for the next sync.
+  - `rebuild()` deletes the file. It then scans every CAS object whose canonical JSON starts with
+    `{"kind":` and re-hashes it under `fv.node.v1`. The canonical `dump()` of a rebuilt index
+    equals that of the incrementally synced one.
+  - A node known only to the CAS (no sidecar, no ref) is found by a rebuild on lookup.
+  - A corrupt sidecar or telemetry line raises `IntegrityError`; it is never skipped.
+  - Branch records are always read from `refs/`, never cached.
+- **Parallel branches (`core/parallel.py`).**
+  - `fork_many(source, names)` validates every name first. It resolves the source to one node and
+    one baseline once, then forks each name at that node (`branch_ops.fork_at`). A source branch
+    that moves in the meantime therefore cannot split the set.
+  - `run_parallel({branch: job})` runs one thread per branch and waits for all of them. ForkVault
+    errors become one `ParallelBranchError` (`FV-BR-007`) that keeps the successful results.
+    Other exceptions are bugs and are re-raised unchanged.
+  - Isolation is structural: each branch has its own workspace, DB copy, intent log, ref, lock,
+    and stat cache. The shared services are thread-safe: event bus, ledger, intent status
+    sidecar, and CAS writes that race on the same id.
+  - Node ids are content hashes, so the heads a branch reaches do not depend on how branches
+    interleave. This is tested against serial runs in both orders.
+- **Compare (`core/compare.py`).** `compare(a, b)` returns a `Comparison`. `files` and `db` are the
+  surface diffs `a → b`. Intent logs are compared as sets of ids: intents staged before the
+  branches diverged have the same id on both sides and count as `http_shared`; the rest are
+  reported as `http_only_in_from` / `http_only_in_to`. `merge_base` is the nearest common
+  first-parent ancestor. CLI: `forkvault compare A B [--patch]`.
+- **Process trees (`proc/tree.py`).** No process outlives its step.
+  - POSIX: the child starts a new session; the tree is killed with `killpg(SIGKILL)`.
+  - Windows: the child starts `CREATE_SUSPENDED`, is assigned to a new Job Object, and only then
+    is resumed (`NtResumeProcess`), so even its first grandchild is inside the job.
+    `TerminateJobObject` kills the tree.
+  - Fallback: if the job cannot be assigned (for example under a restricted token), the runner
+    uses `taskkill /T /F` and then a direct kill. If the suspended child cannot even be opened, it
+    is killed and the step sees exit code 127.
+  - The tree is killed after a timeout **and** after a normal exit. A background grandchild can
+    therefore neither write to the workspace after the checkpoint nor hold the capture pipes open.
+- **INTERCEPT scan of byte arguments.** Byte values in tool arguments (such as an HTTP body) are
+  scanned as decoded text, not as their base64 canonical form. The base64 form tripped the
+  entropy heuristic for any body longer than about 18 bytes, a Phase 2 false positive. Hashing
+  still uses the canonical bytes.
+- **Approval queue (`core/approval_queue.py`).** `RuntimeOptions(approval_queue=True)` installs
+  `QueueBroker`; `forkvault serve` and `ForkVaultSession.open(..., approval_queue=True)` use it.
+  - A waiting step writes `approvals/<id>.json`, and a resolver writes `<id>.resolution.json`.
+  - In-process, a condition variable wakes the waiter; otherwise it polls the file every 50 ms.
+    The server and the agent can therefore be different processes.
+  - Both files are removed when the broker returns. A stale answer is deleted before a new
+    request with the same id is published.
+  - The policy `approvals.timeout_seconds` still bounds every wait (timeout ⇒ rejected, fail
+    closed).
+- **Telemetry hub (`server/hub.py`).** The hub is a sink of the server's own bus, so those events
+  arrive with no delay. It also tails other runs' `events.jsonl` (`poll()`, every 0.5 s under
+  `serve`) and keeps a bounded history of 1000 events. `subscribe()` snapshots the history and
+  registers the live queue under one lock, so a WebSocket client sees no gap and no duplicate
+  between backfill and stream.
+- **Python SDK (`adapters/session.py`).**
+  - `ForkVaultSession.open(project)` opens the vault, or initializes it on first use. A missing
+    project directory is a `ConfigError`.
+  - `@vault_tool` functions take `ctx: ToolContext` first. Each call runs as one step on the
+    *active* session, held in a `ContextVar` so each thread or asyncio task has its own. `with
+    session:` or `session.activate()` sets it.
+  - `fork`, `fork_many`, `checkout`, and `parallel` return or use branch sessions on the same
+    vault.
+  - `agent_result(step)` is the JSON an agent should see: status, node id, and either a
+    plain-JSON value or the structured error.
+- **MCP adapter (`adapters/mcp.py`).**
+  - `McpToolBridge.call_tool` runs the step on a worker thread (`asyncio.to_thread`), while the
+    MCP client keeps running on the caller's event loop (`run_coroutine_threadsafe`).
+  - INTERCEPT runs before the remote call, so a denied call (for example, a secret in the
+    arguments) never reaches the MCP server. `isError` results and timeouts checkpoint as
+    `tool_error`.
+  - `serve_tools` builds a `FastMCP` server whose handlers have the tool's signature without
+    `ctx`.
+  - An import-graph test asserts that importing `forkvault`, `core`, `adapters`, `adapters.mcp`,
+    and `server.app` loads no `mcp` module, and that `core` imports no surface, adapter, or server
+    package.
+- **Server and OpenAPI.** See §16. `docs/openapi.json` is `create_app(None).openapi()` serialized
+  with sorted keys. `forkvault openapi` and `python -m forkvault.server.openapi` regenerate it, and
+  a contract test fails on drift. If `cockpit/dist/` exists (or `serve --static-dir` is given), it
+  is mounted at `/` after the API routes. The test client needs `httpx2`, a dev dependency,
+  because Starlette deprecated `httpx` for its `TestClient`.

@@ -66,6 +66,12 @@ class ApprovalRejectedError(ForkVaultError):
     default_code = "FV-APR-002"
 
 
+class ApprovalNotFoundError(ForkVaultError):
+    """No pending approval with this id (unknown, already answered, or withdrawn)."""
+
+    default_code = "FV-APR-003"
+
+
 class DbError(ForkVaultError):
     default_code = "FV-DB-000"
 
@@ -130,3 +136,17 @@ class InvalidTargetError(ForkVaultError):
 
 class BranchStateError(ForkVaultError):
     default_code = "FV-BR-006"
+
+
+class ParallelBranchError(ForkVaultError):
+    """One or more branches of a parallel run failed; ``context["failed"]`` maps branch → code."""
+
+    default_code = "FV-BR-007"
+
+    def __init__(
+        self, message: str, *, failed: dict[str, ForkVaultError], results: dict[str, object]
+    ) -> None:
+        codes = {name: exc.code for name, exc in sorted(failed.items())}
+        super().__init__(message, context={"failed": codes})
+        self.failed = failed
+        self.results = results

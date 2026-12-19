@@ -165,12 +165,14 @@ class RecoveryAction:
     outcome: Literal["aborted", "redone", "partial"]
 
 
-def recover(svc: Services) -> list[RecoveryAction]:
+def recover(svc: Services, *, branch: str | None = None) -> list[RecoveryAction]:
     """PREPARED ⇒ abort (temps removed; SQLite rolled back). FINALIZING ⇒ redo idempotently.
     FLUSHING ⇒ local resources aborted, journal PARTIAL: the human decides (retry the commit to
     flush only the intents that were not journaled as sent)."""
     actions: list[RecoveryAction] = []
     for journal in svc.journal.pending():
+        if branch is not None and journal.branch != branch:
+            continue
         base, head = svc.node(journal.base), svc.node(journal.head)
         if journal.state == "FINALIZING":
             for surface in _ordered(svc, FINALIZE_ORDER):

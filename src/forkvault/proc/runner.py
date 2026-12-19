@@ -32,6 +32,7 @@ from forkvault.core.surface import StepScope
 from forkvault.policy.engine import PolicyEngine
 from forkvault.proc.argv import check_paths, validate_argv
 from forkvault.proc.env import Endpoint, build_env
+from forkvault.proc.tree import ProcessTree, popen_options
 from forkvault.shield.scanner import Shield
 from forkvault.telemetry.bus import EventBus
 
@@ -60,6 +61,15 @@ class _Capture(threading.Thread):
                 if room > 0:
                     self.data += chunk[:room]
                 self.truncated = self.truncated or len(chunk) > room
+
+
+def _reap(proc: subprocess.Popen[bytes]) -> None:
+    with contextlib.suppress(OSError):
+        proc.kill()
+    proc.wait()
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
 
 
 def _feed(stream: IO[bytes] | None, data: bytes) -> None:
@@ -159,10 +169,28 @@ class ProcRunner:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 shell=False,
+                **popen_options(),
             )
         except OSError as exc:  # e.g. executable not found: the tool failed, policy did not
             message = f"cannot start {normalized}: {type(exc).__name__}".encode()
             return self._finish(scope, normalized, started, (127, b"", message, False, False))
+        try:
+            tree = ProcessTree(proc)
+        except OSError as exc:
+            _reap(proc)
+            message = f"cannot contain {normalized}: {exc}".encode()
+            return self._finish(scope, normalized, started, (127, b"", message, False, False))
+        code, timed_out, out, err = self._wait(proc, tree, stdin, timeout)
+        truncated = out.truncated or err.truncated
+        result = (code, bytes(out.data), bytes(err.data), timed_out, truncated)
+        return self._finish(scope, normalized, started, result)
+
+    @staticmethod
+    def _wait(
+        proc: subprocess.Popen[bytes], tree: ProcessTree, stdin: bytes | None, timeout: float
+    ) -> tuple[int | None, bool, _Capture, _Capture]:
+        """Wait for the child; then kill whatever is left of its tree (no process outlives
+        its step), so the capture threads always see EOF."""
         if proc.stdout is None or proc.stderr is None:  # pragma: no cover - PIPE always set
             raise OSError("subprocess pipes were not created")
         out, err = _Capture(proc.stdout, MAX_CAPTURE), _Capture(proc.stderr, MAX_CAPTURE)
@@ -173,14 +201,15 @@ class ProcRunner:
         try:
             code: int | None = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
             code, timed_out = None, True
+        try:
+            tree.kill()
+            proc.wait()
+        finally:
+            tree.close()
         out.join()
         err.join()
-        truncated = out.truncated or err.truncated
-        result = (code, bytes(out.data), bytes(err.data), timed_out, truncated)
-        return self._finish(scope, normalized, started, result)
+        return code, timed_out, out, err
 
     def _finish(
         self,

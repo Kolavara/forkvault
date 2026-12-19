@@ -144,7 +144,20 @@ class Shield:
 
 
 def _canon_text(args: Mapping[str, object]) -> str:
-    return canonical_bytes(dict(args)).decode("utf-8")
+    """Args as canonical text for scanning. Byte values are scanned as (lossy) text, not as their
+    base64 canonical form: base64 of any body would otherwise trip the entropy heuristic, and
+    encoded known secrets are still matched by the needle search."""
+    return canonical_bytes(_bytes_as_text(dict(args))).decode("utf-8")
+
+
+def _bytes_as_text(value: object) -> object:
+    if isinstance(value, bytes | bytearray):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, list | tuple):
+        return [_bytes_as_text(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _bytes_as_text(v) for k, v in value.items()}
+    return value
 
 
 def _map_strings(value: object, fn: Callable[[str], str]) -> object:

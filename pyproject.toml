@@ -41,6 +41,7 @@ dev = [
     "pytest-socket>=0.7",
     "pytest-timeout>=2.3",
     "hypothesis>=6.112",
+    "httpx2>=2.18",                   # Starlette/FastAPI TestClient transport (contract tests)
     "ruff>=0.8",
     "mypy>=1.13",
     "types-PyYAML>=6.0",

@@ -1,4 +1,5 @@
-"""``forkvault`` CLI: init status log diff fork rollback commit verify recover run intents."""
+"""``forkvault`` CLI: init status log diff compare fork rollback commit verify recover run intents
+serve openapi."""
 
 from __future__ import annotations
 
@@ -223,6 +224,69 @@ def intents(branch: str = "main", project: ProjectOpt = Path()) -> None:
         console.print(table)
 
     _run(go)
+
+
+def _print_compare(vault: Vault, a: str, b: str, *, patch: bool) -> None:
+    result = vault.compare(a, b)
+    base = short(result.merge_base) if result.merge_base else "none"
+    console.print(f"compare {short(result.from_id)} -> {short(result.to_id)} (merge base {base})")
+    for delta in result.files:
+        console.print(f"fs   {delta.op:<6} {delta.path}")
+        if patch:
+            console.print(unified_diff(vault.services.store, delta), end="", markup=False)
+    for row in result.db:
+        target = row.ddl.name if row.ddl is not None else row.pk
+        console.print(f"db   {row.op:<6} {row.db}.{row.table} {target}", markup=False)
+    for sign, entries in (("-", result.http_only_in_from), ("+", result.http_only_in_to)):
+        for entry in entries:
+            intent = entry.intent
+            console.print(f"http {sign} {intent.method:<6} {intent.url}", markup=False)
+    console.print(f"http shared intents: {result.http_shared}")
+    if result.empty:
+        console.print("no differences")
+
+
+@app.command()
+def compare(
+    ref_a: str,
+    ref_b: str,
+    patch: Annotated[bool, typer.Option("--patch", "-p")] = False,
+    project: ProjectOpt = Path(),
+) -> None:
+    """Unified cross-branch diff: files, DB rows, and staged HTTP intents (- a only, + b only)."""
+    _run(lambda: _print_compare(open_vault(project), ref_a, ref_b, patch=patch))
+
+
+@app.command()
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    branch: Annotated[str, typer.Option("--branch", "-b", help="Active branch.")] = "main",
+    token: Annotated[
+        str | None, typer.Option(envvar="FORKVAULT_TOKEN", help="Bearer token (default: random).")
+    ] = None,
+    static_dir: Annotated[Path | None, typer.Option(help="Cockpit build to serve.")] = None,
+    project: ProjectOpt = Path(),
+) -> None:
+    """Start the Cockpit API (FastAPI + WebSocket) on loopback."""
+    from forkvault.server.launch import ServeOptions, build_state, run_server  # noqa: PLC0415
+
+    def go() -> None:
+        opts = ServeOptions(project, host, port, branch, token, static_dir)
+        state = build_state(opts)
+        console.print(f"ForkVault Cockpit API on http://{host}:{port}  (branch {branch})")
+        console.print(f"bearer token: {state.token}", markup=False)
+        run_server(state, host, port)
+
+    _run(go)
+
+
+@app.command()
+def openapi(out: Path = Path("docs") / "openapi.json") -> None:
+    """Write the deterministic OpenAPI document for the Cockpit API."""
+    from forkvault.server.openapi import write_openapi  # noqa: PLC0415
+
+    console.print(f"wrote {write_openapi(out).as_posix()}")
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -18,6 +18,7 @@ from forkvault.core.approval import (
     InteractiveBroker,
     StaticBroker,
 )
+from forkvault.core.approval_queue import ApprovalQueue, QueueBroker
 from forkvault.core.cas import ObjectStore
 from forkvault.core.clock import Clock, SystemClock
 from forkvault.core.errors import ConfigError
@@ -55,6 +56,7 @@ class RuntimeOptions:
     approvals: ApprovalBroker | None = None  # None ⇒ from ``approvals.mode``
     environ: Mapping[str, str] | None = None  # None ⇒ ``os.environ``
     interactive: bool | None = None  # None ⇒ ``sys.stdin.isatty()``
+    approval_queue: bool = False  # True ⇒ approvals wait in ``.forkvault/approvals/`` (Cockpit)
 
 
 def broker_from_config(
@@ -170,9 +172,12 @@ def build_services(
         all_sinks.append(JsonlSink(layout.runs / run_id / "events.jsonl"))
     bus = EventBus(run_id, clock, all_sinks)
     interactive = opts.interactive if opts.interactive is not None else sys.stdin.isatty()
-    broker = opts.approvals or broker_from_config(
-        loaded.policy.approvals, environ, interactive=interactive
-    )
+    broker = opts.approvals
+    if broker is None and opts.approval_queue:
+        queue = ApprovalQueue(layout.approvals, clock)
+        broker = QueueBroker(queue, timeout_seconds=loaded.policy.approvals.timeout_seconds)
+    if broker is None:
+        broker = broker_from_config(loaded.policy.approvals, environ, interactive=interactive)
     core = _Core(
         layout,
         store,
